@@ -31,6 +31,7 @@ const {
 const SERVICE_LABEL = "com.remodex.bridge";
 const DEFAULT_PAIRING_WAIT_TIMEOUT_MS = 10_000;
 const DEFAULT_PAIRING_WAIT_INTERVAL_MS = 200;
+const DEFAULT_LAUNCHD_PROVIDER_ENV_NAMES = ["AZURE_OPENAI_API_KEY"];
 
 // Runs the bridge inside launchd while keeping QR rendering in the foreground CLI command.
 function runMacOSBridgeService({ env = process.env, platform = process.platform } = {}) {
@@ -85,6 +86,7 @@ async function startMacOSBridgeService({
   clearBridgeStatus({ env, fsImpl });
   ensureRemodexStateDir({ env, fsImpl, osImpl });
   ensureRemodexLogsDir({ env, fsImpl, osImpl });
+  syncLaunchdProviderEnvironment({ env, execFileSyncImpl });
 
   const plistPath = writeLaunchAgentPlist({
     env,
@@ -392,6 +394,44 @@ function assertRelayConfigured(config) {
   throw new Error("No relay URL configured. Run ./run-local-remodex.sh or set REMODEX_RELAY before enabling the macOS bridge service.");
 }
 
+function syncLaunchdProviderEnvironment({
+  env = process.env,
+  execFileSyncImpl = execFileSync,
+} = {}) {
+  for (const name of resolveLaunchdProviderEnvNames(env)) {
+    const value = normalizeNonEmptyString(env?.[name]);
+    if (!value) {
+      continue;
+    }
+
+    execFileSyncImpl("launchctl", [
+      "setenv",
+      name,
+      value,
+    ], { stdio: "ignore" });
+  }
+}
+
+function resolveLaunchdProviderEnvNames(env = process.env) {
+  const explicitNames = normalizeNonEmptyString(env?.REMODEX_FORWARD_PROVIDER_ENV)
+    .split(",")
+    .map((name) => name.trim())
+    .filter(Boolean);
+  const names = explicitNames.length > 0
+    ? explicitNames
+    : DEFAULT_LAUNCHD_PROVIDER_ENV_NAMES;
+
+  return [...new Set(names.filter(isSafeProviderEnvName))];
+}
+
+function isSafeProviderEnvName(name) {
+  return /^[A-Z_][A-Z0-9_]*$/.test(name);
+}
+
+function normalizeNonEmptyString(value) {
+  return typeof value === "string" && value.trim() ? value.trim() : "";
+}
+
 function launchAgentDomain(env) {
   return `gui/${resolveUid(env)}`;
 }
@@ -449,7 +489,9 @@ module.exports = {
   printMacOSBridgeServiceStatus,
   resetMacOSBridgePairing,
   resolveLaunchAgentPlistPath,
+  resolveLaunchdProviderEnvNames,
   runMacOSBridgeService,
   startMacOSBridgeService,
   stopMacOSBridgeService,
+  syncLaunchdProviderEnvironment,
 };

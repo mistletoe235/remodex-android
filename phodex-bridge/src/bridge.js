@@ -37,6 +37,7 @@ const {
 const { createBridgePackageVersionStatusReader } = require("./package-version-status");
 const { createPushNotificationServiceClient } = require("./push-notification-service-client");
 const { createPushNotificationTracker } = require("./push-notification-tracker");
+const { applyModelAliasesToCodexRequest } = require("./model-aliases");
 const {
   loadOrCreateBridgeDeviceState,
   rememberLastSeenPhoneAppVersion,
@@ -554,14 +555,15 @@ function startBridge({
     if (handleBridgeManagedThreadTurnsListRequest(rawMessage)) {
       return;
     }
+    const codexRequest = applyModelAliasesToCodexRequest(rawMessage, config.modelAliases);
     rememberForwardedRequestMethod(rawMessage);
-    rememberThreadFromMessage("phone", rawMessage);
-    bridgeTrafficStats.record("codexOutbound", rawMessage, {
+    rememberThreadFromMessage("phone", codexRequest);
+    bridgeTrafficStats.record("codexOutbound", codexRequest, {
       label: classifyBridgeTrafficMessageLabel(rawMessage, {
         applicationRequestMethodsById: applicationTrafficRequestMethodsById,
       }),
     });
-    codex.send(rawMessage);
+    codex.send(codexRequest);
   }
 
   // Encrypts bridge-generated responses instead of letting the relay see plaintext.

@@ -7,6 +7,7 @@
 const { execFile } = require("child_process");
 const fs = require("fs");
 const path = require("path");
+const { resolveModelAliases } = require("./model-aliases");
 const { createThreadRolloutActivityWatcher } = require("./rollout-watch");
 
 const DEFAULT_BUNDLE_ID = "com.openai.codex";
@@ -572,6 +573,7 @@ function readBridgeConfig({
       DEFAULT_DEBOUNCE_MS
     ),
     codexEndpoint,
+    modelAliases: resolveModelAliases({ env, fsImpl }),
     refreshCommand,
     codexBundleId: readFirstDefinedEnv(["REMODEX_CODEX_BUNDLE_ID"], DEFAULT_BUNDLE_ID, env),
     codexAppPath: DEFAULT_APP_PATH,

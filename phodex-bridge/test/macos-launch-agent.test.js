@@ -15,8 +15,10 @@ const {
   printMacOSBridgePairingQr,
   resetMacOSBridgePairing,
   resolveLaunchAgentPlistPath,
+  resolveLaunchdProviderEnvNames,
   runMacOSBridgeService,
   stopMacOSBridgeService,
+  syncLaunchdProviderEnvironment,
 } = require("../src/macos-launch-agent");
 const {
   writeDaemonConfig,
@@ -210,6 +212,44 @@ test("getMacOSBridgeServiceStatus reports launchd + runtime metadata together", 
     assert.equal(status.bridgeStatus?.connectionStatus, "connected");
     assert.equal(status.pairingSession?.pairingPayload?.sessionId, "session-2");
   });
+});
+
+test("syncLaunchdProviderEnvironment forwards configured provider secrets to launchd", () => {
+  const calls = [];
+
+  syncLaunchdProviderEnvironment({
+    env: {
+      AZURE_OPENAI_API_KEY: "azure-key",
+      REMODEX_FORWARD_PROVIDER_ENV: "AZURE_OPENAI_API_KEY,OPENAI_API_KEY,bad-name",
+      OPENAI_API_KEY: "openai-key",
+    },
+    execFileSyncImpl(command, args, options) {
+      calls.push([command, args, options]);
+    },
+  });
+
+  assert.deepEqual(calls, [
+    [
+      "launchctl",
+      ["setenv", "AZURE_OPENAI_API_KEY", "azure-key"],
+      { stdio: "ignore" },
+    ],
+    [
+      "launchctl",
+      ["setenv", "OPENAI_API_KEY", "openai-key"],
+      { stdio: "ignore" },
+    ],
+  ]);
+});
+
+test("resolveLaunchdProviderEnvNames defaults to Azure and filters unsafe names", () => {
+  assert.deepEqual(resolveLaunchdProviderEnvNames({}), ["AZURE_OPENAI_API_KEY"]);
+  assert.deepEqual(
+    resolveLaunchdProviderEnvNames({
+      REMODEX_FORWARD_PROVIDER_ENV: "AZURE_OPENAI_API_KEY,1_BAD,bad-name,CUSTOM_KEY",
+    }),
+    ["AZURE_OPENAI_API_KEY", "CUSTOM_KEY"]
+  );
 });
 
 function withTempDaemonEnv(run) {

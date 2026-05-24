@@ -8836,6 +8836,7 @@ class BridgeThreadSyncService(
                 rawPath = path,
                 itemId = itemObject.firstString("id"),
                 fallbackName = "Viewed image",
+                previewDataUrl = itemObject.firstString("previewDataUrl", "preview_data_url"),
             ),
         )
     }
@@ -8870,6 +8871,7 @@ class BridgeThreadSyncService(
                 rawPath = savedPath,
                 itemId = itemObject.firstString("id"),
                 fallbackName = "Generated image",
+                previewDataUrl = itemObject.firstString("previewDataUrl", "preview_data_url"),
             ),
         )
     }
@@ -8878,6 +8880,7 @@ class BridgeThreadSyncService(
         rawPath: String,
         itemId: String?,
         fallbackName: String,
+        previewDataUrl: String? = null,
     ): RemodexConversationAttachment? {
         val normalizedPath = rawPath.trim().takeIf(String::isNotEmpty) ?: return null
         val displayName = File(normalizedPath).name.takeIf(String::isNotBlank) ?: fallbackName
@@ -8885,7 +8888,10 @@ class BridgeThreadSyncService(
             id = itemId ?: "attachment-$displayName",
             uriString = normalizeConversationAttachmentUri(normalizedPath),
             displayName = displayName,
-            previewDataUrl = normalizedPath.takeIf(::isInlineImageDataUrl),
+            previewDataUrl = previewDataUrl
+                ?.trim()
+                ?.takeIf(::isInlineImageDataUrl)
+                ?: normalizedPath.takeIf(::isInlineImageDataUrl),
         )
     }
 
@@ -10448,7 +10454,10 @@ class BridgeThreadSyncService(
                                     uriString = uri,
                                     attachmentIndex = index,
                                 ),
-                            previewDataUrl = uri.takeIf(::isInlineImageDataUrl),
+                            previewDataUrl = objectValue.firstString("previewDataUrl", "preview_data_url")
+                                ?.trim()
+                                ?.takeIf(::isInlineImageDataUrl)
+                                ?: uri.takeIf(::isInlineImageDataUrl),
                         )
                     }
                 }

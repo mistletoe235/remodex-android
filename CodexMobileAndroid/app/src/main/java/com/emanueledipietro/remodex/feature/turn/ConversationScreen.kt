@@ -4,6 +4,8 @@ package com.emanueledipietro.remodex.feature.turn
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.SystemClock
@@ -13,6 +15,9 @@ import android.view.HapticFeedbackConstants
 import android.view.ViewGroup
 import android.widget.ImageView
 import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.MutableTransitionState
@@ -115,6 +120,7 @@ import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Computer
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.FileDownload
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.ArrowDownward
@@ -219,6 +225,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
 import coil.compose.AsyncImage
 import com.emanueledipietro.remodex.data.threads.StreamingAssistantTextState
 import com.emanueledipietro.remodex.feature.appshell.AppUiState
@@ -270,6 +277,7 @@ import com.emanueledipietro.remodex.model.StructuredSecretAnswerPlaceholder
 import com.emanueledipietro.remodex.model.RemodexRateLimitBucket
 import com.emanueledipietro.remodex.model.RemodexRateLimitDisplayRow
 import com.emanueledipietro.remodex.model.remodexLocalizedText
+import com.emanueledipietro.remodex.platform.media.GalleryImageSaver
 import com.emanueledipietro.remodex.platform.media.isSupportedComposerImageUri
 import com.emanueledipietro.remodex.ui.RemodexBrandMark
 import com.emanueledipietro.remodex.ui.theme.RemodexConversationChrome
@@ -347,6 +355,120 @@ private data class AttachmentImagePreviewState(
     val imageUri: String,
     val title: String,
 )
+
+private data class PendingAttachmentGallerySave(
+    val bitmap: Bitmap,
+    val suggestedName: String,
+    val onComplete: () -> Unit,
+)
+
+private interface AttachmentImageSaveController {
+    fun saveBitmap(
+        bitmap: Bitmap,
+        suggestedName: String,
+        onComplete: () -> Unit = {},
+    )
+
+    fun saveDataUrl(
+        dataUrl: String,
+        suggestedName: String,
+        onComplete: () -> Unit = {},
+    )
+}
+
+@Composable
+private fun rememberAttachmentImageSaveController(): AttachmentImageSaveController {
+    val context = LocalContext.current
+    val appContext = remember(context) { context.applicationContext }
+    val coroutineScope = rememberCoroutineScope()
+    var pendingSave by remember { mutableStateOf<PendingAttachmentGallerySave?>(null) }
+
+    fun showToastMessage(message: String) {
+        Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+    }
+
+    fun performSave(request: PendingAttachmentGallerySave) {
+        coroutineScope.launch {
+            val result = GalleryImageSaver.saveBitmap(
+                context = appContext,
+                bitmap = request.bitmap,
+                suggestedName = request.suggestedName,
+            )
+            result.fold(
+                onSuccess = {
+                    showToastMessage("Saved to Photos.")
+                },
+                onFailure = { error ->
+                    showToastMessage(error.message ?: "Couldn't save this image.")
+                },
+            )
+            request.onComplete()
+        }
+    }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        val request = pendingSave
+        pendingSave = null
+        if (granted && request != null) {
+            performSave(request)
+        } else if (!granted) {
+            showToastMessage("Storage permission is required to save images to Photos.")
+            request?.onComplete()
+        }
+    }
+
+    fun enqueueSave(request: PendingAttachmentGallerySave) {
+        val permission = GalleryImageSaver.requiredWritePermission()
+        if (
+            permission != null &&
+            ContextCompat.checkSelfPermission(context, permission) != PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingSave = request
+            permissionLauncher.launch(permission)
+            return
+        }
+        performSave(request)
+    }
+
+    return remember(context, appContext) {
+        object : AttachmentImageSaveController {
+            override fun saveBitmap(
+                bitmap: Bitmap,
+                suggestedName: String,
+                onComplete: () -> Unit,
+            ) {
+                enqueueSave(
+                    PendingAttachmentGallerySave(
+                        bitmap = bitmap,
+                        suggestedName = suggestedName,
+                        onComplete = onComplete,
+                    ),
+                )
+            }
+
+            override fun saveDataUrl(
+                dataUrl: String,
+                suggestedName: String,
+                onComplete: () -> Unit,
+            ) {
+                val bytes = decodeInlineImageDataUrlBytes(dataUrl)
+                val bitmap = bytes?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
+                if (bitmap == null) {
+                    showToastMessage("Couldn't load this image.")
+                    onComplete()
+                    return
+                }
+                saveBitmap(
+                    bitmap = bitmap,
+                    suggestedName = suggestedName,
+                    onComplete = onComplete,
+                )
+            }
+        }
+    }
+}
 
 internal data class VisibleConversationTimelineWindow(
     val items: List<RemodexConversationItem>,
@@ -6255,6 +6377,7 @@ private fun ComposerAccessoryStrip(
 ) {
     val composer = uiState.composer
     val chrome = remodexConversationChrome()
+    val saveController = rememberAttachmentImageSaveController()
     var attachmentPreview by remember(composer.attachments) { mutableStateOf<AttachmentImagePreviewState?>(null) }
     val neutralChipColors = remember(chrome) {
         ComposerAccessoryChipColors(
@@ -6367,6 +6490,7 @@ private fun ComposerAccessoryStrip(
     attachmentPreview?.let { preview ->
         AttachmentImagePreviewDialog(
             preview = preview,
+            saveController = saveController,
             onDismiss = { attachmentPreview = null },
         )
     }
@@ -13552,7 +13676,9 @@ private fun MessageAttachmentStrip(
     val thumbnailHeightPx = remember(density) {
         with(density) { 76.dp.roundToPx() }
     }
+    val saveController = rememberAttachmentImageSaveController()
     var attachmentPreview by remember(attachments) { mutableStateOf<AttachmentImagePreviewState?>(null) }
+    var savingAttachmentId by remember(attachments) { mutableStateOf<String?>(null) }
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = if (alignToEnd) Arrangement.End else Arrangement.Start,
@@ -13566,6 +13692,9 @@ private fun MessageAttachmentStrip(
                 val renderUri = attachment.renderUriString
                 val canRenderThumbnail = remember(renderUri) {
                     canRenderAttachmentThumbnail(renderUri)
+                }
+                val canSaveAttachment = remember(renderUri) {
+                    renderUri.trim().startsWith("data:image", ignoreCase = true)
                 }
                 val onPreviewAttachment = remember(attachment, renderUri, canRenderThumbnail) {
                     {
@@ -13591,10 +13720,11 @@ private fun MessageAttachmentStrip(
                     shadowElevation = 0.dp,
                     tonalElevation = 0.dp,
                 ) {
-                    Column(
-                        modifier = Modifier.padding(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
+                    Box {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
                         val inlinePreviewBitmap = remember(renderUri, canRenderThumbnail) {
                             if (!canRenderThumbnail) {
                                 null
@@ -13645,6 +13775,48 @@ private fun MessageAttachmentStrip(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
+                        }
+                        if (canSaveAttachment) {
+                            Surface(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(6.dp),
+                                shape = CircleShape,
+                                color = Color.Black.copy(alpha = 0.46f),
+                                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
+                            ) {
+                                IconButton(
+                                    onClick = {
+                                        if (savingAttachmentId == attachment.id) {
+                                            return@IconButton
+                                        }
+                                        savingAttachmentId = attachment.id
+                                        saveController.saveDataUrl(
+                                            dataUrl = renderUri,
+                                            suggestedName = attachment.displayName,
+                                            onComplete = {
+                                                savingAttachmentId = null
+                                            },
+                                        )
+                                    },
+                                    modifier = Modifier.size(32.dp),
+                                ) {
+                                    if (savingAttachmentId == attachment.id) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 2.dp,
+                                            color = Color.White,
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Outlined.FileDownload,
+                                            contentDescription = "Save attachment",
+                                            tint = Color.White,
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -13654,6 +13826,7 @@ private fun MessageAttachmentStrip(
     attachmentPreview?.let { preview ->
         AttachmentImagePreviewDialog(
             preview = preview,
+            saveController = saveController,
             onDismiss = { attachmentPreview = null },
         )
     }
@@ -13669,12 +13842,14 @@ private fun composerAttachmentPreviewUri(attachment: RemodexComposerAttachment):
 @Composable
 private fun AttachmentImagePreviewDialog(
     preview: AttachmentImagePreviewState,
+    saveController: AttachmentImageSaveController,
     onDismiss: () -> Unit,
 ) {
     val decodedBitmap = remember(preview.imageUri) {
         decodeInlineImageDataUrlBytes(preview.imageUri)
             ?.let { bytes -> BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }
     }
+    var isSaving by remember(preview.imageUri) { mutableStateOf(false) }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -13737,6 +13912,45 @@ private fun AttachmentImagePreviewDialog(
                             contentDescription = "Close preview",
                             tint = Color.White,
                         )
+                    }
+                }
+
+                if (decodedBitmap != null) {
+                    Surface(
+                        shape = CircleShape,
+                        color = Color.Black.copy(alpha = 0.42f),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+                    ) {
+                        IconButton(
+                            onClick = {
+                                if (isSaving) {
+                                    return@IconButton
+                                }
+                                isSaving = true
+                                saveController.saveBitmap(
+                                    bitmap = decodedBitmap,
+                                    suggestedName = preview.title,
+                                    onComplete = {
+                                        isSaving = false
+                                    },
+                                )
+                            },
+                            modifier = Modifier.size(40.dp),
+                        ) {
+                            if (isSaving) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = Color.White,
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Outlined.FileDownload,
+                                    contentDescription = "Save image",
+                                    tint = Color.White,
+                                )
+                            }
+                        }
                     }
                 }
 

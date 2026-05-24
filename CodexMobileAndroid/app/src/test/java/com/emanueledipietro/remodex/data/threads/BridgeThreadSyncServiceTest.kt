@@ -14580,6 +14580,7 @@ class BridgeThreadSyncServiceTest {
                                                                 put("id", JsonPrimitive("image-view-1"))
                                                                 put("type", JsonPrimitive("image_view"))
                                                                 put("path", JsonPrimitive("/tmp/preview.png"))
+                                                                put("preview_data_url", JsonPrimitive("data:image/png;base64,VIEW"))
                                                             },
                                                         )
                                                         add(
@@ -14588,6 +14589,7 @@ class BridgeThreadSyncServiceTest {
                                                                 put("type", JsonPrimitive("image_generation"))
                                                                 put("revisedPrompt", JsonPrimitive("A local architecture diagram"))
                                                                 put("savedPath", JsonPrimitive("/tmp/generated-diagram.png"))
+                                                                put("preview_data_url", JsonPrimitive("data:image/png;base64,GENERATED"))
                                                             },
                                                         )
                                                     },
@@ -14638,12 +14640,14 @@ class BridgeThreadSyncServiceTest {
             assertEquals("Viewed Image", imageViewItem.text)
             assertEquals(1, imageViewItem.attachments.size)
             assertTrue(imageViewItem.attachments.single().uriString.startsWith("file:"))
+            assertEquals("data:image/png;base64,VIEW", imageViewItem.attachments.single().previewDataUrl)
 
             val imageGenerationItem = projected.single { item -> item.kind == ConversationItemKind.IMAGE_GENERATION }
             assertEquals("Generated Image", imageGenerationItem.text)
             assertTrue(imageGenerationItem.supportingText.orEmpty().contains("A local architecture diagram"))
             assertEquals(1, imageGenerationItem.attachments.size)
             assertTrue(imageGenerationItem.attachments.single().uriString.startsWith("file:"))
+            assertEquals("data:image/png;base64,GENERATED", imageGenerationItem.attachments.single().previewDataUrl)
         } finally {
             coordinator.disconnect()
             advanceUntilIdle()

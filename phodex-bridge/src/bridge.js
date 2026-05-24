@@ -5,6 +5,7 @@
 // Depends on: ws, crypto, os, path, ./codex-home, ./qr, ./codex-desktop-refresher, ./codex-transport, ./rollout-watch, ./voice-handler, ./ios-app-compatibility
 
 const WebSocket = require("ws");
+const fs = require("fs");
 const { randomBytes } = require("crypto");
 const { execFile } = require("child_process");
 const os = require("os");
@@ -61,6 +62,10 @@ const BRIDGE_STATUS_HEARTBEAT_INTERVAL_MS = 5_000;
 const STALE_RELAY_STATUS_MESSAGE = "Relay heartbeat stalled; reconnect pending.";
 const RELAY_HISTORY_IMAGE_REFERENCE_URL = "remodex://history-image-elided";
 const RELAY_THREAD_PAYLOAD_SOFT_LIMIT_BYTES = 4 * 1024 * 1024;
+const RELAY_INLINE_IMAGE_PREVIEW_MAX_BYTES = readPositiveIntegerEnv(
+  "REMODEX_INLINE_IMAGE_PREVIEW_MAX_BYTES",
+  10 * 1024 * 1024
+);
 const RELAY_HISTORY_TEXT_TAIL_LIMIT_CHARS = 24_000;
 const RELAY_HISTORY_RECENT_TURN_TARGET = 40;
 const RELAY_TURNS_LIST_TARGET_BUDGET_MS = 5_500;
@@ -1300,6 +1305,11 @@ function normalizeNonEmptyString(value) {
   return typeof value === "string" && value.trim() ? value.trim() : "";
 }
 
+function readPositiveIntegerEnv(name, fallback) {
+  const value = Number(process.env[name]);
+  return Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback;
+}
+
 function parseAdaptiveThreadTurnsListRequest(rawMessage) {
   const parsed = parseBridgeJSON(rawMessage);
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -1523,42 +1533,15 @@ function sanitizeThreadHistoryImagesForRelay(rawMessage, requestMethod, requestP
     }
 
     let turnDidChange = false;
+    const turnThreadId = normalizeNonEmptyString(turn.threadId)
+      || normalizeNonEmptyString(turn.thread_id)
+      || normalizeNonEmptyString(thread.id);
     const sanitizedItems = turn.items.map((item) => {
-      if (!item || typeof item !== "object") {
-        return item;
-      }
-
-      let itemDidChange = false;
-      let sanitizedItem = item;
-
-      if (Array.isArray(item.content)) {
-        const sanitizedContent = item.content.map((contentItem) => {
-          const sanitizedEntry = sanitizeInlineHistoryImageContentItem(contentItem);
-          if (sanitizedEntry !== contentItem) {
-            itemDidChange = true;
-          }
-          return sanitizedEntry;
-        });
-
-        if (itemDidChange) {
-          sanitizedItem = {
-            ...sanitizedItem,
-            content: sanitizedContent,
-          };
-        }
-      }
-
-      const sanitizedCompactionItem = sanitizeCompactionHistoryItem(sanitizedItem);
-      if (sanitizedCompactionItem !== sanitizedItem) {
-        sanitizedItem = sanitizedCompactionItem;
-        itemDidChange = true;
-      }
-
-      if (itemDidChange) {
+      const sanitizedItem = sanitizeRelayHistoryItem(item, turnThreadId);
+      if (sanitizedItem !== item) {
         turnDidChange = true;
       }
-
-      return itemDidChange ? sanitizedItem : item;
+      return sanitizedItem;
     });
 
     if (!turnDidChange) {
@@ -1655,7 +1638,7 @@ function sanitizeRelayHistoryItem(item, threadId = "") {
   }
 
   let itemDidChange = false;
-  let sanitizedItem = annotateImageGenerationHistoryItem(item, threadId);
+  let sanitizedItem = annotateLocalImagePreviewHistoryItem(item, threadId);
   if (sanitizedItem !== item) {
     itemDidChange = true;
   }
@@ -1882,6 +1865,40 @@ function annotateImageGenerationHistoryItem(item, threadId = "") {
   return annotateImageGenerationPayload(item, threadId);
 }
 
+function annotateLocalImagePreviewHistoryItem(item, threadId = "") {
+  const annotatedGeneratedItem = annotateImageGenerationHistoryItem(item, threadId);
+  if (!annotatedGeneratedItem || typeof annotatedGeneratedItem !== "object" || Array.isArray(annotatedGeneratedItem)) {
+    return annotatedGeneratedItem;
+  }
+
+  const normalizedType = normalizeRelayHistoryContentType(annotatedGeneratedItem.type);
+  if (!isRelayHistoryLocalImageItemType(normalizedType)) {
+    return annotatedGeneratedItem;
+  }
+
+  const existingPreviewDataUrl = normalizeNonEmptyString(annotatedGeneratedItem.preview_data_url)
+    || normalizeNonEmptyString(annotatedGeneratedItem.previewDataUrl);
+  if (existingPreviewDataUrl) {
+    return annotatedGeneratedItem;
+  }
+
+  const imagePath = normalizeNonEmptyString(annotatedGeneratedItem.path)
+    || normalizeNonEmptyString(annotatedGeneratedItem.file_path)
+    || normalizeNonEmptyString(annotatedGeneratedItem.saved_path)
+    || normalizeNonEmptyString(annotatedGeneratedItem.savedPath)
+    || normalizeNonEmptyString(annotatedGeneratedItem.url);
+  const previewDataUrl = inlineImageDataUrlForRelay(imagePath)
+    || localImagePreviewDataUrlForRelay(imagePath);
+  if (!previewDataUrl) {
+    return annotatedGeneratedItem;
+  }
+
+  return {
+    ...annotatedGeneratedItem,
+    preview_data_url: previewDataUrl,
+  };
+}
+
 function annotateImageGenerationPayload(item, threadId) {
   if (!item || typeof item !== "object" || Array.isArray(item)) {
     return item;
@@ -1903,6 +1920,19 @@ function annotateImageGenerationPayload(item, threadId) {
     nextItem = {
       ...nextItem,
       saved_path: generatedPath,
+    };
+    didChange = true;
+  }
+
+  const existingPreviewDataUrl = normalizeNonEmptyString(item.preview_data_url)
+    || normalizeNonEmptyString(item.previewDataUrl);
+  const previewDataUrl = existingPreviewDataUrl
+    || inlineImageDataUrlForRelay(item.result)
+    || localImagePreviewDataUrlForRelay(generatedPath);
+  if (previewDataUrl && !existingPreviewDataUrl) {
+    nextItem = {
+      ...nextItem,
+      preview_data_url: previewDataUrl,
     };
     didChange = true;
   }
@@ -1950,6 +1980,15 @@ function isGeneratedImageRelayType(normalizedType) {
     || normalizedType === "imageview";
 }
 
+function isRelayHistoryLocalImageItemType(normalizedType) {
+  return normalizedType === "imageview"
+    || normalizedType === "viewedimage"
+    || normalizedType === "image"
+    || normalizedType === "localimage"
+    || normalizedType === "inputimage"
+    || normalizedType === "outputimage";
+}
+
 function liveGeneratedImageThreadId(params) {
   const event = params?.event && typeof params.event === "object" && !Array.isArray(params.event)
     ? params.event
@@ -1982,11 +2021,26 @@ function sanitizeInlineHistoryImageContentItem(contentItem) {
     return contentItem;
   }
 
-  const hasInlineUrl = hasInlineHistoryImageDataURL(contentItem.url)
-    || hasInlineHistoryImageDataURL(contentItem.image_url)
-    || hasInlineHistoryImageDataURL(contentItem.path);
-  if (!hasInlineUrl) {
-    return contentItem;
+  const inlineDataUrl = findInlineHistoryImageDataURL(contentItem.url)
+    || findInlineHistoryImageDataURL(contentItem.image_url)
+    || findInlineHistoryImageDataURL(contentItem.path);
+  if (!inlineDataUrl) {
+    const existingPreviewDataUrl = normalizeNonEmptyString(contentItem.preview_data_url)
+      || normalizeNonEmptyString(contentItem.previewDataUrl);
+    if (existingPreviewDataUrl) {
+      return contentItem;
+    }
+
+    const imagePath = normalizeNonEmptyString(contentItem.url)
+      || normalizeNonEmptyString(contentItem.image_url)
+      || normalizeNonEmptyString(contentItem.path);
+    const previewDataUrl = localImagePreviewDataUrlForRelay(imagePath);
+    return previewDataUrl
+      ? {
+        ...contentItem,
+        preview_data_url: previewDataUrl,
+      }
+      : contentItem;
   }
 
   const {
@@ -1999,6 +2053,11 @@ function sanitizeInlineHistoryImageContentItem(contentItem) {
   return {
     ...rest,
     url: RELAY_HISTORY_IMAGE_REFERENCE_URL,
+    ...(
+      inlineImageDataUrlForRelay(inlineDataUrl)
+        ? { preview_data_url: inlineImageDataUrlForRelay(inlineDataUrl) }
+        : {}
+    ),
   };
 }
 
@@ -2006,6 +2065,98 @@ function normalizeRelayHistoryContentType(value) {
   return typeof value === "string"
     ? value.toLowerCase().replace(/[\s_-]+/g, "")
     : "";
+}
+
+function inlineImageDataUrlForRelay(value) {
+  const normalized = normalizeNonEmptyString(value);
+  if (!normalized.toLowerCase().startsWith("data:image")) {
+    return "";
+  }
+  const byteLength = inlineImageDataUrlByteLength(normalized);
+  if (!Number.isFinite(byteLength) || byteLength <= 0 || byteLength > RELAY_INLINE_IMAGE_PREVIEW_MAX_BYTES) {
+    return "";
+  }
+  return normalized;
+}
+
+function inlineImageDataUrlByteLength(dataUrl) {
+  const commaIndex = dataUrl.indexOf(",");
+  if (commaIndex < 0) {
+    return 0;
+  }
+  const metadata = dataUrl.slice(0, commaIndex).toLowerCase();
+  if (!metadata.startsWith("data:image") || !metadata.includes(";base64")) {
+    return 0;
+  }
+  try {
+    return Buffer.from(dataUrl.slice(commaIndex + 1).trim(), "base64").length;
+  } catch {
+    return 0;
+  }
+}
+
+function localImagePreviewDataUrlForRelay(rawPath) {
+  const localPath = normalizeLocalImagePath(rawPath);
+  if (!localPath) {
+    return "";
+  }
+
+  try {
+    const stats = fs.statSync(localPath);
+    if (!stats.isFile() || stats.size <= 0 || stats.size > RELAY_INLINE_IMAGE_PREVIEW_MAX_BYTES) {
+      return "";
+    }
+    const bytes = fs.readFileSync(localPath);
+    const mimeType = detectImageMimeType(bytes);
+    if (!mimeType) {
+      return "";
+    }
+    return `data:${mimeType};base64,${bytes.toString("base64")}`;
+  } catch {
+    return "";
+  }
+}
+
+function normalizeLocalImagePath(rawPath) {
+  const normalized = normalizeNonEmptyString(rawPath);
+  if (!normalized || normalized.includes("\0")) {
+    return "";
+  }
+  if (normalized.startsWith("file://")) {
+    try {
+      return decodeURIComponent(new URL(normalized).pathname);
+    } catch {
+      return "";
+    }
+  }
+  return path.isAbsolute(normalized) ? normalized : "";
+}
+
+function detectImageMimeType(bytes) {
+  if (!Buffer.isBuffer(bytes) || bytes.length < 12) {
+    return "";
+  }
+  if (
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47
+  ) {
+    return "image/png";
+  }
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return "image/jpeg";
+  }
+  if (bytes.slice(0, 4).toString("ascii") === "GIF8") {
+    return "image/gif";
+  }
+  if (
+    bytes.slice(0, 4).toString("ascii") === "RIFF" &&
+    bytes.slice(8, 12).toString("ascii") === "WEBP"
+  ) {
+    return "image/webp";
+  }
+  return "";
 }
 
 // Covers Codex history variants such as image, local_image, and input_image.
@@ -2017,19 +2168,34 @@ function isRelayHistoryImageContentType(normalizedType) {
 }
 
 function hasInlineHistoryImageDataURL(value) {
+  return Boolean(findInlineHistoryImageDataURL(value));
+}
+
+function findInlineHistoryImageDataURL(value) {
   if (typeof value === "string") {
-    return value.toLowerCase().startsWith("data:image");
+    return value.trim().toLowerCase().startsWith("data:image") ? value.trim() : "";
   }
 
   if (Array.isArray(value)) {
-    return value.some(hasInlineHistoryImageDataURL);
+    for (const entry of value) {
+      const inlineDataUrl = findInlineHistoryImageDataURL(entry);
+      if (inlineDataUrl) {
+        return inlineDataUrl;
+      }
+    }
+    return "";
   }
 
   if (value && typeof value === "object") {
-    return Object.values(value).some(hasInlineHistoryImageDataURL);
+    for (const entry of Object.values(value)) {
+      const inlineDataUrl = findInlineHistoryImageDataURL(entry);
+      if (inlineDataUrl) {
+        return inlineDataUrl;
+      }
+    }
   }
 
-  return false;
+  return "";
 }
 
 function parseBridgeJSON(value) {

@@ -6,6 +6,9 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
 const {
   buildHeartbeatBridgeStatus,
   buildPublishedBridgeStatus,
@@ -411,7 +414,97 @@ test("sanitizeThreadHistoryImagesForRelay replaces inline history images with li
   assert.deepEqual(content[1], {
     type: "image",
     url: "remodex://history-image-elided",
+    preview_data_url: "data:image/png;base64,AAAA",
   });
+});
+
+test("sanitizeThreadHistoryImagesForRelay adds local previews for image view history items", () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "remodex-history-image-preview-"));
+  const imagePath = path.join(tempDir, "viewed.png");
+  fs.writeFileSync(imagePath, Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    0x00, 0x00, 0x00, 0x0d,
+  ]));
+  const rawMessage = JSON.stringify({
+    id: "req-thread-read-local-image-view",
+    result: {
+      thread: {
+        id: "thread-images",
+        turns: [
+          {
+            id: "turn-1",
+            items: [
+              {
+                id: "view-1",
+                type: "image_view",
+                path: imagePath,
+              },
+            ],
+          },
+        ],
+      },
+    },
+  });
+
+  const sanitized = JSON.parse(
+    sanitizeThreadHistoryImagesForRelay(rawMessage, "thread/read")
+  );
+  const item = sanitized.result.thread.turns[0].items[0];
+
+  assert.equal(item.path, imagePath);
+  assert.equal(
+    item.preview_data_url,
+    `data:image/png;base64,${fs.readFileSync(imagePath).toString("base64")}`
+  );
+});
+
+test("sanitizeThreadHistoryImagesForRelay adds local previews for image content paths", () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "remodex-history-content-preview-"));
+  const imagePath = path.join(tempDir, "content.png");
+  fs.writeFileSync(imagePath, Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    0x00, 0x00, 0x00, 0x0d,
+  ]));
+  const rawMessage = JSON.stringify({
+    id: "req-thread-read-local-image-content",
+    result: {
+      thread: {
+        id: "thread-images",
+        turns: [
+          {
+            id: "turn-1",
+            items: [
+              {
+                id: "item-user",
+                type: "user_message",
+                content: [
+                  {
+                    type: "input_text",
+                    text: "Look at this screenshot",
+                  },
+                  {
+                    type: "image",
+                    path: imagePath,
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    },
+  });
+
+  const sanitized = JSON.parse(
+    sanitizeThreadHistoryImagesForRelay(rawMessage, "thread/read")
+  );
+  const content = sanitized.result.thread.turns[0].items[0].content;
+
+  assert.equal(content[1].path, imagePath);
+  assert.equal(
+    content[1].preview_data_url,
+    `data:image/png;base64,${fs.readFileSync(imagePath).toString("base64")}`
+  );
 });
 
 test("sanitizeThreadHistoryImagesForRelay leaves unrelated RPC payloads unchanged", () => {
@@ -677,6 +770,7 @@ test("sanitizeThreadHistoryImagesForRelay sanitizes turns-list inline images", (
   );
 
   assert.equal(sanitized.result.data[0].items[0].content[1].url, "remodex://history-image-elided");
+  assert.equal(sanitized.result.data[0].items[0].content[1].preview_data_url, "data:image/png;base64,AAAA");
   assert.equal(sanitized.result.data[0].items[0].content[1].image_url, undefined);
   assert.equal(sanitized.result.nextCursor, "cursor-2");
 });
@@ -747,6 +841,7 @@ test("sanitizeThreadHistoryImagesForRelay annotates turns-list generated image h
   const item = sanitized.result.data[0].items[0];
 
   assert.equal(item.saved_path.endsWith("/thread-images/call-1.png"), true);
+  assert.equal(item.preview_data_url, "data:image/png;base64,AAAA");
   assert.equal(item.result, undefined);
   assert.equal(item.result_elided_for_relay, true);
   assert.equal(sanitized.result.nextCursor, "cursor-4");
@@ -972,6 +1067,33 @@ test("sanitizeLiveGeneratedImageMessageForRelay annotates generated image payloa
   const sanitized = JSON.parse(sanitizeLiveGeneratedImageMessageForRelay(rawMessage));
 
   assert.equal(sanitized.params.item.saved_path.endsWith("/thread-images/call-1.png"), true);
+  assert.equal(sanitized.params.item.preview_data_url, "data:image/png;base64,AAAA");
   assert.equal(sanitized.params.item.result, undefined);
   assert.equal(sanitized.params.item.result_elided_for_relay, true);
+});
+
+test("sanitizeLiveGeneratedImageMessageForRelay adds local image previews for image view paths", () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "remodex-image-preview-"));
+  const imagePath = path.join(tempDir, "screenshot.png");
+  fs.writeFileSync(imagePath, Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    0x00, 0x00, 0x00, 0x0d,
+  ]));
+  const rawMessage = JSON.stringify({
+    method: "codex/event/item_completed",
+    params: {
+      item: {
+        id: "view-1",
+        type: "image_view",
+        path: imagePath,
+      },
+    },
+  });
+
+  const sanitized = JSON.parse(sanitizeLiveGeneratedImageMessageForRelay(rawMessage));
+
+  assert.equal(
+    sanitized.params.item.preview_data_url,
+    `data:image/png;base64,${fs.readFileSync(imagePath).toString("base64")}`
+  );
 });

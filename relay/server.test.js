@@ -200,6 +200,44 @@ test("trusted session resolve returns the current live session for a trusted iph
   });
 });
 
+test("trusted session resolve accepts any phone in a multi-phone registration", async () => {
+  const firstPhone = makePhoneIdentity();
+  const secondPhone = makePhoneIdentity();
+
+  await withServer(async ({ port }) => {
+    const mac = new WebSocket(`ws://127.0.0.1:${port}/relay/live-session-multi-trust`, {
+      headers: {
+        "x-role": "mac",
+        "x-mac-device-id": "mac-multi-trust",
+        "x-mac-identity-public-key": "mac-public-key-multi-trust",
+        "x-trusted-phones": JSON.stringify({
+          [firstPhone.phoneDeviceId]: firstPhone.phoneIdentityPublicKey,
+          [secondPhone.phoneDeviceId]: secondPhone.phoneIdentityPublicKey,
+        }),
+      },
+    });
+    await onceOpen(mac);
+
+    const response = await fetch(`http://127.0.0.1:${port}/v1/trusted/session/resolve`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(makeTrustedResolveBody({
+        macDeviceId: "mac-multi-trust",
+        phoneIdentity: secondPhone,
+        nonce: "nonce-multi-trust",
+        timestamp: Date.now(),
+      })),
+    });
+
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).sessionId, "live-session-multi-trust");
+
+    const macClosed = onceClosed(mac);
+    mac.close();
+    await macClosed;
+  });
+});
+
 test("trusted session resolve rejects iphones that are not trusted for the live mac", async () => {
   const trustedPhone = makePhoneIdentity();
   const otherPhone = makePhoneIdentity();
@@ -550,6 +588,47 @@ test("websocket relay forwards between mac and iphone on the base relay path", a
     mac.close();
     iphone.close();
     await Promise.all([macClosed, iphoneClosed]);
+  });
+});
+
+test("websocket relay keeps multiple iphones on the same session", async () => {
+  await withServer(async ({ port }) => {
+    const mac = new WebSocket(`ws://127.0.0.1:${port}/relay/session-multi-phone`, {
+      headers: { "x-role": "mac" },
+    });
+    const firstIphone = new WebSocket(`ws://127.0.0.1:${port}/relay/session-multi-phone`, {
+      headers: { "x-role": "iphone" },
+    });
+    const secondIphone = new WebSocket(`ws://127.0.0.1:${port}/relay/session-multi-phone`, {
+      headers: { "x-role": "iphone" },
+    });
+
+    await Promise.all([onceOpen(mac), onceOpen(firstIphone), onceOpen(secondIphone)]);
+
+    let firstClosed = false;
+    firstIphone.once("close", () => {
+      firstClosed = true;
+    });
+
+    const firstReceived = onceMessage(firstIphone);
+    const secondReceived = onceMessage(secondIphone);
+    mac.send(JSON.stringify({ fanout: true }));
+
+    assert.equal(await firstReceived, "{\"fanout\":true}");
+    assert.equal(await secondReceived, "{\"fanout\":true}");
+    assert.equal(firstClosed, false);
+
+    const macReceived = onceMessage(mac);
+    secondIphone.send(JSON.stringify({ fromSecond: true }));
+    assert.equal(await macReceived, "{\"fromSecond\":true}");
+
+    const macClosed = onceClosed(mac);
+    const firstIphoneClosed = onceClosed(firstIphone);
+    const secondIphoneClosed = onceClosed(secondIphone);
+    mac.close();
+    firstIphone.close();
+    secondIphone.close();
+    await Promise.all([macClosed, firstIphoneClosed, secondIphoneClosed]);
   });
 });
 

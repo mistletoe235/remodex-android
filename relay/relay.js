@@ -108,23 +108,6 @@ function setupRelay(
       registerLiveMacSession(session.macRegistration);
       console.log(`[relay] Mac connected -> ${relaySessionLogLabel(sessionId)}`);
     } else {
-      // Keep one live iPhone RPC client per session to avoid competing sockets.
-      for (const existingClient of session.clients) {
-        if (existingClient === ws) {
-          continue;
-        }
-        if (
-          existingClient.readyState === WebSocket.OPEN
-          || existingClient.readyState === WebSocket.CONNECTING
-        ) {
-          existingClient.close(
-            CLOSE_CODE_IPHONE_REPLACED,
-            "Replaced by newer iPhone connection"
-          );
-        }
-        session.clients.delete(existingClient);
-      }
-
       session.clients.add(ws);
       console.log(
         `[relay] iPhone connected -> ${relaySessionLogLabel(sessionId)} `
@@ -340,10 +323,13 @@ function resolveTrustedMacSession({
     throw createRelayError(404, "session_unavailable", "The trusted Mac is offline right now.");
   }
 
-  if (
-    liveSession.trustedPhoneDeviceId !== normalizedPhoneDeviceId
-    || liveSession.trustedPhonePublicKey !== normalizedPhoneIdentityPublicKey
-  ) {
+  const trustedPhonePublicKey = liveSession.trustedPhones?.[normalizedPhoneDeviceId]
+    || (
+      liveSession.trustedPhoneDeviceId === normalizedPhoneDeviceId
+        ? liveSession.trustedPhonePublicKey
+        : ""
+    );
+  if (trustedPhonePublicKey !== normalizedPhoneIdentityPublicKey) {
     throw createRelayError(403, "phone_not_trusted", "This iPhone is not trusted for the requested Mac.");
   }
 
@@ -498,6 +484,7 @@ function readMacRegistrationHeaders(headers, sessionId) {
     macDeviceId: readHeaderString(headers["x-mac-device-id"]),
     macIdentityPublicKey: readHeaderString(headers["x-mac-identity-public-key"]),
     displayName: readHeaderString(headers["x-machine-name"]),
+    trustedPhones: safeParseJSON(readHeaderString(headers["x-trusted-phones"])),
     trustedPhoneDeviceId: readHeaderString(headers["x-trusted-phone-device-id"]),
     trustedPhonePublicKey: readHeaderString(headers["x-trusted-phone-public-key"]),
     pairingCode: readHeaderString(headers["x-pairing-code"]),
@@ -507,17 +494,38 @@ function readMacRegistrationHeaders(headers, sessionId) {
 }
 
 function normalizeMacRegistration(registration, sessionId) {
+  const trustedPhones = normalizeTrustedPhones(registration?.trustedPhones);
+  const legacyTrustedPhoneDeviceId = normalizeNonEmptyString(registration?.trustedPhoneDeviceId);
+  const legacyTrustedPhonePublicKey = normalizeNonEmptyString(registration?.trustedPhonePublicKey);
+  if (legacyTrustedPhoneDeviceId && legacyTrustedPhonePublicKey && !trustedPhones[legacyTrustedPhoneDeviceId]) {
+    trustedPhones[legacyTrustedPhoneDeviceId] = legacyTrustedPhonePublicKey;
+  }
   return {
     sessionId,
     macDeviceId: normalizeNonEmptyString(registration?.macDeviceId),
     macIdentityPublicKey: normalizeNonEmptyString(registration?.macIdentityPublicKey),
     displayName: normalizeNonEmptyString(registration?.displayName),
-    trustedPhoneDeviceId: normalizeNonEmptyString(registration?.trustedPhoneDeviceId),
-    trustedPhonePublicKey: normalizeNonEmptyString(registration?.trustedPhonePublicKey),
+    trustedPhones,
+    trustedPhoneDeviceId: legacyTrustedPhoneDeviceId,
+    trustedPhonePublicKey: legacyTrustedPhonePublicKey,
     pairingCode: normalizeShortPairingCode(registration?.pairingCode),
     pairingVersion: normalizePositiveInteger(registration?.pairingVersion),
     pairingExpiresAt: normalizePositiveInteger(registration?.pairingExpiresAt),
   };
+}
+
+function normalizeTrustedPhones(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return {};
+  }
+  return Object.fromEntries(
+    Object.entries(value)
+      .map(([phoneDeviceId, phonePublicKey]) => [
+        normalizeNonEmptyString(phoneDeviceId),
+        normalizeNonEmptyString(phonePublicKey),
+      ])
+      .filter(([phoneDeviceId, phonePublicKey]) => phoneDeviceId && phonePublicKey)
+  );
 }
 
 function buildTrustedSessionResolveBytes({

@@ -1157,7 +1157,7 @@ function startBridge({
   }
 }
 
-// Registers the canonical Mac identity and the one trusted iPhone allowed for auto-resolve.
+// Registers the canonical Mac identity and trusted phones allowed for auto-resolve.
 function buildMacRegistrationHeaders(deviceState, pairingSession) {
   const registration = buildMacRegistration(deviceState, pairingSession);
   const headers = {
@@ -1172,15 +1172,27 @@ function buildMacRegistrationHeaders(deviceState, pairingSession) {
     headers["x-trusted-phone-device-id"] = registration.trustedPhoneDeviceId;
     headers["x-trusted-phone-public-key"] = registration.trustedPhonePublicKey;
   }
+  if (Object.keys(registration.trustedPhones || {}).length > 0) {
+    headers["x-trusted-phones"] = JSON.stringify(registration.trustedPhones);
+  }
   return headers;
 }
 
 function buildMacRegistration(deviceState, pairingSession) {
   const trustedPhoneEntry = Object.entries(deviceState?.trustedPhones || {})[0] || null;
+  const trustedPhones = Object.fromEntries(
+    Object.entries(deviceState?.trustedPhones || {})
+      .map(([phoneDeviceId, phonePublicKey]) => [
+        normalizeNonEmptyString(phoneDeviceId),
+        normalizeNonEmptyString(phonePublicKey),
+      ])
+      .filter(([phoneDeviceId, phonePublicKey]) => phoneDeviceId && phonePublicKey)
+  );
   return {
     macDeviceId: normalizeNonEmptyString(deviceState?.macDeviceId),
     macIdentityPublicKey: normalizeNonEmptyString(deviceState?.macIdentityPublicKey),
     displayName: normalizeNonEmptyString(os.hostname()),
+    trustedPhones,
     trustedPhoneDeviceId: normalizeNonEmptyString(trustedPhoneEntry?.[0]),
     trustedPhonePublicKey: normalizeNonEmptyString(trustedPhoneEntry?.[1]),
     pairingCode: normalizeNonEmptyString(pairingSession?.pairingCode),

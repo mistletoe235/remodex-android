@@ -24,11 +24,18 @@ const {
   nonceForDirection,
 } = require("../src/secure-transport");
 
+function createTestBridgeSecureTransport(options) {
+  return createBridgeSecureTransport({
+    ...options,
+    persistTrustedPhones: false,
+  });
+}
+
 test("secure transport rejects plaintext JSON-RPC before the secure handshake", () => {
   const { privateKey, publicKey } = generateKeyPairSync("ed25519");
   const privateJwk = privateKey.export({ format: "jwk" });
   const publicJwk = publicKey.export({ format: "jwk" });
-  const secureTransport = createBridgeSecureTransport({
+  const secureTransport = createTestBridgeSecureTransport({
     sessionId: "session-1",
     relayUrl: "wss://relay.example/relay",
     deviceState: {
@@ -65,7 +72,7 @@ test("secure transport round-trips encrypted payloads after a trusted reconnect 
   const macIdentity = createOkpKeyPair("ed25519");
   const phoneIdentity = createOkpKeyPair("ed25519");
   const phoneEphemeral = createOkpKeyPair("x25519");
-  const secureTransport = createBridgeSecureTransport({
+  const secureTransport = createTestBridgeSecureTransport({
     sessionId: "session-2",
     relayUrl: "wss://relay.example/relay",
     deviceState: {
@@ -249,13 +256,14 @@ test("secure transport round-trips encrypted payloads after a trusted reconnect 
   ]);
 });
 
-test("qr bootstrap allows a fresh QR scan to replace the trusted iPhone", () => {
+test("qr bootstrap keeps earlier trusted phones available for reconnect", () => {
   const macIdentity = createOkpKeyPair("ed25519");
   const firstPhoneIdentity = createOkpKeyPair("ed25519");
   const firstPhoneEphemeral = createOkpKeyPair("x25519");
   const secondPhoneIdentity = createOkpKeyPair("ed25519");
   const secondPhoneEphemeral = createOkpKeyPair("x25519");
-  const secureTransport = createBridgeSecureTransport({
+  const firstPhoneReconnectEphemeral = createOkpKeyPair("x25519");
+  const secureTransport = createTestBridgeSecureTransport({
     sessionId: "session-3",
     relayUrl: "wss://relay.example/relay",
     deviceState: {
@@ -289,6 +297,18 @@ test("qr bootstrap allows a fresh QR scan to replace the trusted iPhone", () => 
     handshakeMode: HANDSHAKE_MODE_QR_BOOTSTRAP,
     lastAppliedBridgeOutboundSeq: 0,
   });
+
+  finishHandshake({
+    secureTransport,
+    sessionId: "session-3",
+    macDeviceId: "mac-3",
+    phoneDeviceId: "phone-3a",
+    macIdentity,
+    phoneIdentity: firstPhoneIdentity,
+    phoneEphemeral: firstPhoneReconnectEphemeral,
+    handshakeMode: HANDSHAKE_MODE_TRUSTED_RECONNECT,
+    lastAppliedBridgeOutboundSeq: 0,
+  });
 });
 
 test("qr bootstrap starts a fresh replay window instead of leaking buffered messages", () => {
@@ -297,7 +317,7 @@ test("qr bootstrap starts a fresh replay window instead of leaking buffered mess
   const firstEphemeral = createOkpKeyPair("x25519");
   const secondEphemeral = createOkpKeyPair("x25519");
   const wireMessages = [];
-  const secureTransport = createBridgeSecureTransport({
+  const secureTransport = createTestBridgeSecureTransport({
     sessionId: "session-4",
     relayUrl: "wss://relay.example/relay",
     deviceState: {
@@ -346,11 +366,90 @@ test("qr bootstrap starts a fresh replay window instead of leaking buffered mess
   assert.equal(wireMessages.length, 1);
 });
 
+test("bridge outbound messages fan out to multiple active phones", () => {
+  const macIdentity = createOkpKeyPair("ed25519");
+  const firstPhoneIdentity = createOkpKeyPair("ed25519");
+  const firstPhoneEphemeral = createOkpKeyPair("x25519");
+  const secondPhoneIdentity = createOkpKeyPair("ed25519");
+  const secondPhoneEphemeral = createOkpKeyPair("x25519");
+  const wireMessages = [];
+  const secureTransport = createTestBridgeSecureTransport({
+    sessionId: "session-5",
+    relayUrl: "wss://relay.example/relay",
+    deviceState: {
+      macDeviceId: "mac-5",
+      macIdentityPrivateKey: macIdentity.privateKey,
+      macIdentityPublicKey: macIdentity.publicKey,
+      trustedPhones: {},
+    },
+  });
+  secureTransport.bindLiveSendWireMessage((message) => {
+    wireMessages.push(message);
+    return true;
+  });
+
+  const firstHandshake = finishHandshake({
+    secureTransport,
+    sessionId: "session-5",
+    macDeviceId: "mac-5",
+    phoneDeviceId: "phone-5a",
+    macIdentity,
+    phoneIdentity: firstPhoneIdentity,
+    phoneEphemeral: firstPhoneEphemeral,
+    handshakeMode: HANDSHAKE_MODE_QR_BOOTSTRAP,
+    lastAppliedBridgeOutboundSeq: 0,
+  });
+  const secondHandshake = finishHandshake({
+    secureTransport,
+    sessionId: "session-5",
+    macDeviceId: "mac-5",
+    phoneDeviceId: "phone-5b",
+    macIdentity,
+    phoneIdentity: secondPhoneIdentity,
+    phoneEphemeral: secondPhoneEphemeral,
+    handshakeMode: HANDSHAKE_MODE_QR_BOOTSTRAP,
+    lastAppliedBridgeOutboundSeq: 0,
+  });
+
+  secureTransport.queueOutboundApplicationMessage(
+    JSON.stringify({ id: "fanout-response", result: { ok: true } }),
+    () => {
+      throw new Error("expected bound sender to handle fanout");
+    }
+  );
+
+  assert.equal(wireMessages.length, 2);
+  const firstKey = deriveMacToPhoneKey({
+    sessionId: "session-5",
+    macDeviceId: "mac-5",
+    phoneDeviceId: "phone-5a",
+    phoneEphemeral: firstPhoneEphemeral,
+    serverHello: firstHandshake.serverHello,
+    transcriptBytes: firstHandshake.transcriptBytes,
+  });
+  const secondKey = deriveMacToPhoneKey({
+    sessionId: "session-5",
+    macDeviceId: "mac-5",
+    phoneDeviceId: "phone-5b",
+    phoneEphemeral: secondPhoneEphemeral,
+    serverHello: secondHandshake.serverHello,
+    transcriptBytes: secondHandshake.transcriptBytes,
+  });
+
+  const envelopes = wireMessages.map((message) => JSON.parse(message));
+  const firstEnvelope = envelopes.find((envelope) => envelope.keyEpoch === firstHandshake.serverHello.keyEpoch);
+  const secondEnvelope = envelopes.find((envelope) => envelope.keyEpoch === secondHandshake.serverHello.keyEpoch);
+  assert.ok(firstEnvelope, "expected first phone envelope");
+  assert.ok(secondEnvelope, "expected second phone envelope");
+  assert.equal(decryptEnvelope(firstEnvelope, firstKey).payloadText, JSON.stringify({ id: "fanout-response", result: { ok: true } }));
+  assert.equal(decryptEnvelope(secondEnvelope, secondKey).payloadText, JSON.stringify({ id: "fanout-response", result: { ok: true } }));
+});
+
 test("rebinding the relay socket replays bridge output from the last phone ack", () => {
   const macIdentity = createOkpKeyPair("ed25519");
   const phoneIdentity = createOkpKeyPair("ed25519");
   const phoneEphemeral = createOkpKeyPair("x25519");
-  const secureTransport = createBridgeSecureTransport({
+  const secureTransport = createTestBridgeSecureTransport({
     sessionId: "session-5",
     relayUrl: "wss://relay.example/relay",
     deviceState: {
@@ -444,7 +543,7 @@ test("resume replay does not advance the replay watermark before a phone ack", (
   const macIdentity = createOkpKeyPair("ed25519");
   const phoneIdentity = createOkpKeyPair("ed25519");
   const phoneEphemeral = createOkpKeyPair("x25519");
-  const secureTransport = createBridgeSecureTransport({
+  const secureTransport = createTestBridgeSecureTransport({
     sessionId: "session-6",
     relayUrl: "wss://relay.example/relay",
     deviceState: {
@@ -658,6 +757,40 @@ function createOkpKeyPair(type) {
     privateKey: base64UrlToBase64(privateJwk.d),
     publicKey: base64UrlToBase64(publicJwk.x),
   };
+}
+
+function deriveMacToPhoneKey({
+  sessionId,
+  macDeviceId,
+  phoneDeviceId,
+  phoneEphemeral,
+  serverHello,
+  transcriptBytes,
+}) {
+  const sharedSecret = diffieHellman({
+    privateKey: createPrivateKey({
+      key: {
+        crv: "X25519",
+        d: base64ToBase64Url(phoneEphemeral.privateKey),
+        kty: "OKP",
+        x: base64ToBase64Url(phoneEphemeral.publicKey),
+      },
+      format: "jwk",
+    }),
+    publicKey: createPublicKey({
+      key: {
+        crv: "X25519",
+        kty: "OKP",
+        x: base64ToBase64Url(serverHello.macEphemeralPublicKey),
+      },
+      format: "jwk",
+    }),
+  });
+  const salt = createHash("sha256").update(transcriptBytes).digest();
+  const infoPrefix = `remodex-e2ee-v1|${sessionId}|${macDeviceId}|${phoneDeviceId}|${serverHello.keyEpoch}`;
+  return Buffer.from(
+    hkdfSync("sha256", sharedSecret, salt, Buffer.from(`${infoPrefix}|macToPhone`, "utf8"), 32)
+  );
 }
 
 function buildTranscriptBytes({

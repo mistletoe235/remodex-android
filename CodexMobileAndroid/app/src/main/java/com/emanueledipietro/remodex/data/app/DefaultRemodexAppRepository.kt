@@ -3593,7 +3593,12 @@ class DefaultRemodexAppRepository(
             }
         }
         baseThreadsState.value.forEach { localThread ->
-            if (localThread.id !in deletedThreadIds && mergedById[localThread.id] == null) {
+            val legacyLocalThreadId = localThread.id.stripLegacyLocalRuntimeThreadId()
+            if (
+                localThread.id !in deletedThreadIds &&
+                mergedById[localThread.id] == null &&
+                mergedById[legacyLocalThreadId] == null
+            ) {
                 mergedById[localThread.id] = localThread
             }
         }
@@ -3724,6 +3729,11 @@ private fun RemodexThreadSummary.applyPersistedThreadName(
 
 private const val ThreadCacheStreamingWriteDebounceMs = 120L
 private const val SelectedThreadStreamingThreadListDebounceMs = 180L
+private const val LegacyLocalRuntimeThreadIdPrefix = "remodex-runtime:local:"
+
+private fun String.stripLegacyLocalRuntimeThreadId(): String {
+    return removePrefix(LegacyLocalRuntimeThreadIdPrefix)
+}
 
 private fun RemodexThreadSummary.toCachedThreadRecord(): CachedThreadRecord {
     return CachedThreadRecord(
@@ -3743,6 +3753,7 @@ private fun RemodexThreadSummary.toCachedThreadRecord(): CachedThreadRecord {
         activeTurnId = activeTurnId,
         latestTurnTerminalState = latestTurnTerminalState,
         stoppedTurnIds = stoppedTurnIds,
+        runtimeConnection = runtimeConnection,
         runtimeConfig = runtimeConfig,
         timelineItems = messages,
         assistantChangeSets = assistantChangeSets,
@@ -3773,6 +3784,7 @@ private fun ThreadSyncSnapshot.toCachedThreadRecord(
         activeTurnId = activeTurnId,
         latestTurnTerminalState = latestTurnTerminalState,
         stoppedTurnIds = stoppedTurnIds,
+        runtimeConnection = runtimeConnection,
         runtimeConfig = runtimeConfig,
         timelineItems = timelineItems,
         assistantChangeSets = assistantChangeSets,
@@ -3967,6 +3979,7 @@ internal fun CachedThreadRecord.toBaseThreadSummary(): RemodexThreadSummary {
         queuedDrafts = 0,
         queuedDraftItems = emptyList(),
         runtimeLabel = runtimeConfig.runtimeLabel,
+        runtimeConnection = runtimeConnection,
         runtimeConfig = runtimeConfig,
         messages = timelineItems,
         assistantChangeSets = assistantChangeSets,

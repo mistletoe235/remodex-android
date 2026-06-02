@@ -546,6 +546,14 @@ function readBridgeConfig({
     "",
     env
   );
+  const codexRemoteHosts = readFirstDefinedEnv(
+    ["REMODEX_CODEX_REMOTE_HOSTS"],
+    "",
+    env
+  )
+    .split(",")
+    .map((host) => host.trim())
+    .filter(Boolean);
   const refreshCommand = readFirstDefinedEnv(
     ["REMODEX_REFRESH_COMMAND", "PHODEX_ON_PHONE_MESSAGE"],
     "",
@@ -573,6 +581,7 @@ function readBridgeConfig({
       DEFAULT_DEBOUNCE_MS
     ),
     codexEndpoint,
+    codexRemoteHosts,
     modelAliases: resolveModelAliases({ env, fsImpl }),
     refreshCommand,
     codexBundleId: readFirstDefinedEnv(["REMODEX_CODEX_BUNDLE_ID"], DEFAULT_BUNDLE_ID, env),

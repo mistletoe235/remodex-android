@@ -25,6 +25,7 @@ data class RemodexThreadSummary(
     val queuedDrafts: Int,
     val queuedDraftItems: List<RemodexQueuedDraft> = emptyList(),
     val runtimeLabel: String,
+    val runtimeConnection: RemodexRuntimeConnectionPresentation = RemodexRuntimeConnectionPresentation(),
     val runtimeConfig: RemodexRuntimeConfig = RemodexRuntimeConfig(),
     val messages: List<RemodexConversationItem>,
     val assistantChangeSets: List<RemodexAssistantChangeSet> = emptyList(),

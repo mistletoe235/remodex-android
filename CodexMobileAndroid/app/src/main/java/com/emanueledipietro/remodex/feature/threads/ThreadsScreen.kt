@@ -1751,6 +1751,7 @@ private fun ProjectHeaderRow(
     val managedWorktreeProjectPath = remember(group.projectPath) {
         group.projectPath?.takeIf(::isCodexManagedWorktreeProject)
     }
+    val remoteLabel = group.runtimeConnection.projectLabel
 
     Box(
         modifier = Modifier
@@ -1781,6 +1782,27 @@ private fun ProjectHeaderRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+            if (!remoteLabel.isNullOrBlank()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.widthIn(max = 96.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFF22C55E)),
+                    )
+                    Text(
+                        text = remoteLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
         }
 
         ProjectHeaderActionButton(

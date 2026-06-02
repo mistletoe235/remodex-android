@@ -2,6 +2,7 @@ package com.emanueledipietro.remodex.feature.threads
 
 import com.emanueledipietro.remodex.model.RemodexThreadSummary
 import com.emanueledipietro.remodex.model.RemodexThreadSyncState
+import com.emanueledipietro.remodex.model.RemodexRuntimeConnectionPresentation
 import com.emanueledipietro.remodex.model.isCodexManagedWorktreeProject
 import com.emanueledipietro.remodex.model.normalizeRemodexFilesystemProjectPath
 import com.emanueledipietro.remodex.model.remodexProjectDisplayLabel
@@ -17,6 +18,7 @@ data class SidebarThreadGroup(
     val label: String,
     val kind: SidebarThreadGroupKind,
     val projectPath: String? = null,
+    val runtimeConnection: RemodexRuntimeConnectionPresentation = RemodexRuntimeConnectionPresentation(),
     val threads: List<RemodexThreadSummary>,
     val iconSystemName: String = when (kind) {
         SidebarThreadGroupKind.PROJECT -> projectIconSystemName(projectPath)
@@ -58,14 +60,20 @@ object SidebarThreadGrouping {
 
         val projectGroups = liveThreads
             .groupBy { thread ->
-                normalizeRemodexFilesystemProjectPath(thread.projectPath) ?: CloudProjectGroupKey
+                val projectKey = normalizeRemodexFilesystemProjectPath(thread.projectPath) ?: CloudProjectGroupKey
+                "${thread.runtimeConnection.id}|$projectKey"
             }
-            .map { (projectKey, projectThreads) ->
+            .map { (_, projectThreads) ->
+                val runtimeConnection = projectThreads.firstOrNull()?.runtimeConnection
+                    ?: RemodexRuntimeConnectionPresentation()
+                val projectKey = normalizeRemodexFilesystemProjectPath(projectThreads.firstOrNull()?.projectPath.orEmpty())
+                    ?: CloudProjectGroupKey
                 SidebarThreadGroup(
-                    id = "project:$projectKey",
+                    id = "project:${runtimeConnection.id}:$projectKey",
                     label = projectLabel(projectKey),
                     kind = SidebarThreadGroupKind.PROJECT,
                     projectPath = projectKey.takeUnless { it == CloudProjectGroupKey },
+                    runtimeConnection = runtimeConnection,
                     threads = projectThreads.sortedWith(threadRecencyComparator()),
                 )
             }

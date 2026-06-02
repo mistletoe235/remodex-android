@@ -36,6 +36,7 @@ import com.emanueledipietro.remodex.model.RemodexPermissionGrantScope
 import com.emanueledipietro.remodex.model.RemodexRevertApplyResult
 import com.emanueledipietro.remodex.model.RemodexRevertPreviewResult
 import com.emanueledipietro.remodex.model.RemodexRuntimeDefaults
+import com.emanueledipietro.remodex.model.RemodexRuntimeConnectionPresentation
 import com.emanueledipietro.remodex.model.RemodexRuntimeConfig
 import com.emanueledipietro.remodex.model.RemodexPluginMetadata
 import com.emanueledipietro.remodex.model.RemodexSkillMetadata
@@ -65,6 +66,7 @@ data class ThreadSyncSnapshot(
     val activeTurnId: String? = null,
     val latestTurnTerminalState: RemodexTurnTerminalState? = null,
     val stoppedTurnIds: Set<String> = emptySet(),
+    val runtimeConnection: RemodexRuntimeConnectionPresentation = RemodexRuntimeConnectionPresentation(),
     val runtimeConfig: RemodexRuntimeConfig,
     val timelineMutations: List<TimelineMutation>,
     val timelineItems: List<RemodexConversationItem> = emptyList(),

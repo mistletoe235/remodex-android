@@ -69,6 +69,7 @@ import com.emanueledipietro.remodex.model.RemodexRevertPreviewResult
 import com.emanueledipietro.remodex.model.RemodexAccessMode
 import com.emanueledipietro.remodex.model.RemodexBridgeUpdatePrompt
 import com.emanueledipietro.remodex.model.RemodexRuntimeDefaults
+import com.emanueledipietro.remodex.model.RemodexRuntimeConnectionPresentation
 import com.emanueledipietro.remodex.model.RemodexRuntimeConfig
 import com.emanueledipietro.remodex.model.RemodexRuntimeMetaMapper
 import com.emanueledipietro.remodex.model.RemodexServiceTier
@@ -10149,6 +10150,9 @@ class BridgeThreadSyncService(
                 availableModels = availableModels.value,
             ),
         )
+        val runtimeConnection = parseThreadRuntimeConnection(threadObject)
+            ?: existing?.runtimeConnection
+            ?: RemodexRuntimeConnectionPresentation()
         val activityState = decodeThreadActivityState(
             threadObject.firstObject("status"),
         )
@@ -10172,11 +10176,45 @@ class BridgeThreadSyncService(
             activeTurnId = activeTurnIdByThread[id],
             latestTurnTerminalState = latestTurnTerminalStateByThread[id],
             stoppedTurnIds = stoppedTurnIdsByThread[id].orEmpty(),
+            runtimeConnection = runtimeConnection,
             runtimeConfig = runtimeConfig,
             timelineMutations = existing?.timelineMutations.orEmpty(),
             timelineItems = existing?.timelineItems.orEmpty(),
             assistantChangeSets = existing?.assistantChangeSets.orEmpty(),
         ).withThreadHistoryPaginationState()
+    }
+
+    private fun parseThreadRuntimeConnection(threadObject: JsonObject): RemodexRuntimeConnectionPresentation? {
+        val runtimeObject = threadObject.firstObject("remodexRuntime", "runtimeConnection") ?: return null
+        val transport = runtimeObject
+            .firstString("transport", "type", "kind")
+            ?.trim()
+            ?.takeIf(String::isNotEmpty)
+            ?: "local"
+        val remoteHost = runtimeObject
+            .firstString("remoteHost", "remote_host", "host")
+            ?.trim()
+            ?.takeIf(String::isNotEmpty)
+        val displayName = runtimeObject
+            .firstString("displayName", "display_name", "name")
+            ?.trim()
+            ?.takeIf(String::isNotEmpty)
+            ?: remoteHost
+            ?: "Local Mac"
+        val id = runtimeObject
+            .firstString("id", "runtimeId", "runtime_id")
+            ?.trim()
+            ?.takeIf(String::isNotEmpty)
+            ?: when {
+                transport.equals("remote", ignoreCase = true) && !remoteHost.isNullOrBlank() -> "remote:$remoteHost"
+                else -> transport
+            }
+        return RemodexRuntimeConnectionPresentation(
+            id = id,
+            transport = transport,
+            remoteHost = remoteHost,
+            displayName = displayName,
+        )
     }
 
     private fun decodeHistorySnapshotData(
@@ -11799,6 +11837,7 @@ class BridgeThreadSyncService(
             stoppedTurnIds = snapshot.stoppedTurnIds,
             queuedDrafts = 0,
             runtimeLabel = snapshot.runtimeConfig.runtimeLabel,
+            runtimeConnection = snapshot.runtimeConnection,
             runtimeConfig = snapshot.runtimeConfig,
             messages = emptyList(),
             assistantChangeSets = snapshot.assistantChangeSets,

@@ -1134,6 +1134,7 @@ fun ThreadSyncSnapshot.toCachedThreadRecord(): CachedThreadRecord {
         activeTurnId = activeTurnId,
         latestTurnTerminalState = latestTurnTerminalState,
         stoppedTurnIds = stoppedTurnIds,
+        runtimeConnection = runtimeConnection,
         runtimeConfig = runtimeConfig,
         timelineItems = TurnTimelineReducer.project(rawTimelineItems),
         hasRemoteOlderHistory = hasRemoteOlderHistory,

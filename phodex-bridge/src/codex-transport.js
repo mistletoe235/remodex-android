@@ -9,6 +9,7 @@ const { createUtf8ChunkDecoder } = require("./utf8-chunk-decoder");
 
 function createCodexTransport({
   endpoint = "",
+  remoteHost = "",
   env = process.env,
   WebSocketImpl = null,
   spawnImpl = spawn,
@@ -20,11 +21,11 @@ function createCodexTransport({
     });
   }
 
-  return createSpawnTransport({ env, spawnImpl });
+  return createSpawnTransport({ env, remoteHost, spawnImpl });
 }
 
-function createSpawnTransport({ env, spawnImpl = spawn }) {
-  const launch = createCodexLaunchPlan({ env });
+function createSpawnTransport({ env, remoteHost = "", spawnImpl = spawn }) {
+  const launch = createCodexLaunchPlan({ env, remoteHost });
   const codex = spawnImpl(launch.command, launch.args, launch.options);
 
   let stdoutBuffer = "";
@@ -115,11 +116,65 @@ function createSpawnTransport({ env, spawnImpl = spawn }) {
 
 // Builds a single, platform-aware launch path so the bridge never "guesses"
 // between multiple commands and accidentally starts duplicate runtimes.
-function createCodexLaunchPlan({ env }) {
+function createCodexLaunchPlan({ env, remoteHost = "" }) {
   const sharedOptions = {
     stdio: ["pipe", "pipe", "pipe"],
     env: { ...env },
   };
+
+  if (remoteHost) {
+    const remotePayload = [
+      'PATH="${CODEX_INSTALL_DIR:-$HOME/.local/bin}:$PATH"',
+      "export PATH",
+      "codex app-server",
+    ].join("; ");
+    const loginShellWrapper = [
+      'if [ -z "$SHELL" ] || [ ! -x "$SHELL" ]; then',
+      'echo "Codex remote SSH requires SHELL to point to an executable login shell" >&2;',
+      "exit 127;",
+      "fi;",
+      'CODEX_REMOTE_PAYLOAD="$1";',
+      "export CODEX_REMOTE_PAYLOAD;",
+      'case "${SHELL##*/}" in',
+      "csh|tcsh)",
+      'exec "$SHELL" -i -c \'set loginsh=1; if ( -r /etc/csh.login ) source /etc/csh.login; if ( -r ~/.login ) source ~/.login; exec /bin/sh -c "$CODEX_REMOTE_PAYLOAD"\'',
+      ";;",
+      "nu)",
+      'exec "$SHELL" -l -i -c \'exec /bin/sh -c $env.CODEX_REMOTE_PAYLOAD\'',
+      ";;",
+      "*)",
+      'exec "$SHELL" -l -i -c \'exec /bin/sh -c "$CODEX_REMOTE_PAYLOAD"\'',
+      ";;",
+      "esac",
+    ].join(" ");
+    const remoteCommand = [
+      "sh",
+      "-c",
+      loginShellWrapper,
+      "sh",
+      remotePayload,
+    ].map(shellQuote).join(" ");
+    return {
+      command: "ssh",
+      args: [
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ClearAllForwardings=yes",
+        "-o",
+        "ConnectTimeout=10",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=12",
+        remoteHost,
+        remoteCommand,
+      ],
+      options: sharedOptions,
+      description: "`ssh <remote> codex app-server`",
+    };
+  }
 
   if (process.platform === "win32") {
     return {
@@ -139,6 +194,10 @@ function createCodexLaunchPlan({ env }) {
     options: sharedOptions,
     description: "`codex app-server`",
   };
+}
+
+function shellQuote(value) {
+  return `'${String(value).replace(/'/g, "'\\''")}'`;
 }
 
 // Stops the exact process tree we launched on Windows so the shell wrapper

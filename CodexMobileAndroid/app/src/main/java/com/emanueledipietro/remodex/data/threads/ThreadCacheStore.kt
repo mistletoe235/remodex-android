@@ -2,6 +2,7 @@ package com.emanueledipietro.remodex.data.threads
 
 import com.emanueledipietro.remodex.model.RemodexConversationItem
 import com.emanueledipietro.remodex.model.RemodexRuntimeConfig
+import com.emanueledipietro.remodex.model.RemodexRuntimeConnectionPresentation
 import com.emanueledipietro.remodex.model.RemodexAssistantChangeSet
 import com.emanueledipietro.remodex.model.RemodexTurnTerminalState
 import com.emanueledipietro.remodex.model.RemodexThreadSyncState
@@ -24,6 +25,7 @@ data class CachedThreadRecord(
     val activeTurnId: String? = null,
     val latestTurnTerminalState: RemodexTurnTerminalState? = null,
     val stoppedTurnIds: Set<String> = emptySet(),
+    val runtimeConnection: RemodexRuntimeConnectionPresentation = RemodexRuntimeConnectionPresentation(),
     val runtimeConfig: RemodexRuntimeConfig,
     val timelineItems: List<RemodexConversationItem>,
     val assistantChangeSets: List<RemodexAssistantChangeSet> = emptyList(),

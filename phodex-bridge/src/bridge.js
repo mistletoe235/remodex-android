@@ -82,6 +82,8 @@ const RELAY_TURNS_LIST_PAGINATION_RESULT_KEYS = [
 ];
 const TRAFFIC_REQUEST_METHOD_TTL_MS = 2 * 60_000;
 const TRAFFIC_TOP_LABEL_LIMIT = 8;
+const LOCAL_RUNTIME_ID = "local";
+const RUNTIME_THREAD_ID_PREFIX = "remodex-runtime:";
 function startBridge({
   config: explicitConfig = null,
   printPairingQr = true,
@@ -114,6 +116,8 @@ function startBridge({
   logIOSAppCompatibilityWarning(cachedIOSAppCompatibilityWarning);
   const sessionId = relaySession.sessionId;
   const relaySessionUrl = `${relayBaseUrl}/${sessionId}`;
+  const runtimeDescriptors = buildRuntimeDescriptors(config);
+  const runtimeConnection = buildRuntimeConnectionStatus(runtimeDescriptors);
   const notificationSecret = randomBytes(24).toString("hex");
   const desktopRefresher = new CodexDesktopRefresher({
     enabled: config.refreshEnabled,
@@ -148,7 +152,10 @@ function startBridge({
   let lastPublishedBridgeStatus = null;
   let lastConnectionStatus = null;
   let codexHandshakeState = config.codexEndpoint ? "warm" : "cold";
+  let lastInitializeParams = null;
   const forwardedInitializeRequestIds = new Set();
+  const initializedRuntimeIds = new Set(config.codexEndpoint ? runtimeDescriptors.map((runtime) => runtime.id) : []);
+  const runtimeInitializePromises = new Map();
   const bridgeManagedCodexRequestWaiters = new Map();
   const forwardedRequestMethodsById = new Map();
   const relaySanitizedResponseMethodsById = new Map();
@@ -203,11 +210,21 @@ function startBridge({
   let contextUsageWatcher = null;
   let watchedContextUsageKey = null;
 
-  const codex = createCodexTransport({
-    endpoint: config.codexEndpoint,
-    env: process.env,
-    logPrefix: "[remodex]",
-  });
+  const runtimeTransports = new Map(runtimeDescriptors.map((runtime) => [
+    runtime.id,
+    {
+      runtime,
+      transport: createCodexTransport({
+        endpoint: runtime.endpoint,
+        remoteHost: runtime.remoteHost,
+        env: process.env,
+        logPrefix: "[remodex]",
+      }),
+    },
+  ]));
+  const unavailableRuntimeIds = new Set();
+  const primaryRuntime = runtimeDescriptors[0];
+  const codex = runtimeTransports.get(primaryRuntime.id).transport;
   const voiceHandler = createVoiceHandler({
     sendCodexRequest,
     logPrefix: "[remodex]",
@@ -220,7 +237,19 @@ function startBridge({
     lastError: "",
   });
 
-  codex.onError((error) => {
+  for (const { runtime, transport } of runtimeTransports.values()) {
+    transport.onError((error) => {
+      handleRuntimeError(runtime, transport, error);
+    });
+  }
+
+  function handleRuntimeError(runtime, transport, error) {
+    if (runtime.id !== primaryRuntime.id) {
+      unavailableRuntimeIds.add(runtime.id);
+      console.warn(`[remodex] Failed to connect to Codex runtime ${runtime.displayName}: ${error.message}`);
+      console.warn(`[remodex] Launch command: ${transport.describe()}`);
+      return;
+    }
     publishBridgeStatus({
       state: "error",
       connectionStatus: "error",
@@ -229,14 +258,17 @@ function startBridge({
     });
     if (config.codexEndpoint) {
       console.error(`[remodex] Failed to connect to Codex endpoint: ${config.codexEndpoint}`);
+    } else if (runtime.remoteHost) {
+      console.error(`[remodex] Failed to connect to Codex remote host: ${runtime.remoteHost}`);
+      console.error(`[remodex] Launch command: ${transport.describe()}`);
     } else {
       console.error("[remodex] Failed to start `codex app-server`.");
-      console.error(`[remodex] Launch command: ${codex.describe()}`);
+      console.error(`[remodex] Launch command: ${transport.describe()}`);
       console.error("[remodex] Make sure the Codex CLI is installed and that the launcher works on this OS.");
     }
     console.error(error.message);
     process.exit(1);
-  });
+  }
 
   function clearReconnectTimer() {
     if (!reconnectTimer) {
@@ -263,6 +295,7 @@ function startBridge({
         bridgeTrafficStats.snapshot(),
         {
           lastActivityAt: lastRelayActivityAt,
+          runtimeConnection,
         }
       );
       onBridgeStatus?.(lastPublishedBridgeStatus);
@@ -347,7 +380,7 @@ function startBridge({
 
     if (closeCode === 4000 || closeCode === 4001) {
       logConnectionStatus("disconnected");
-      shutdown(codex, () => socket, () => {
+      shutdownAllRuntimes(() => {
         isShuttingDown = true;
         clearReconnectTimer();
         clearRelayWatchdog();
@@ -456,7 +489,13 @@ function startBridge({
   pushServiceClient.logUnavailable();
   connectRelay();
 
-  codex.onMessage((message) => {
+  for (const { runtime, transport } of runtimeTransports.values()) {
+    transport.onMessage((message) => {
+      handleRuntimeMessage(runtime, message);
+    });
+  }
+
+  function handleRuntimeMessage(runtime, message) {
     pruneExpiredTrafficRequestMethods(applicationTrafficRequestMethodsById);
     bridgeTrafficStats.record("codexInbound", message, {
       label: classifyBridgeTrafficMessageLabel(message, {
@@ -468,20 +507,34 @@ function startBridge({
       return;
     }
     updatePendingAuthLoginFromCodexMessage(message);
-    trackCodexHandshakeState(message);
+    if (runtime.id === primaryRuntime.id) {
+      trackCodexHandshakeState(message);
+    }
     desktopRefresher.handleOutbound(message);
     pushNotificationTracker.handleOutbound(message);
     rememberThreadFromMessage("codex", message);
-    const relayBoundMessage = sanitizeRelayBoundCodexMessage(message);
+    const relayBoundMessage = sanitizeRelayBoundCodexMessage(namespaceRuntimeMessageForRelay(message, runtime));
     bridgeTrafficStats.record("relayOutboundApplication", relayBoundMessage, {
       label: classifyBridgeTrafficMessageLabel(relayBoundMessage, {
         applicationRequestMethodsById: applicationTrafficRequestMethodsById,
       }),
     });
     secureTransport.queueOutboundApplicationMessage(relayBoundMessage, sendRelayWireMessage);
-  });
+  }
 
-  codex.onClose(() => {
+  for (const { runtime, transport } of runtimeTransports.values()) {
+    transport.onClose(() => {
+      handleRuntimeClose(runtime);
+    });
+  }
+
+  function handleRuntimeClose(runtime) {
+    if (runtime.id !== primaryRuntime.id) {
+      unavailableRuntimeIds.add(runtime.id);
+      initializedRuntimeIds.delete(runtime.id);
+      console.warn(`[remodex] Codex runtime closed: ${runtime.displayName}`);
+      return;
+    }
     clearRelayWatchdog();
     clearBridgeStatusHeartbeat();
     logConnectionStatus("disconnected");
@@ -501,20 +554,29 @@ function startBridge({
     if (socket?.readyState === WebSocket.OPEN || socket?.readyState === WebSocket.CONNECTING) {
       socket.close();
     }
-  });
+  }
 
-  process.on("SIGINT", () => shutdown(codex, () => socket, () => {
+  process.on("SIGINT", () => shutdownAllRuntimes(() => {
     isShuttingDown = true;
     clearReconnectTimer();
     clearRelayWatchdog();
     clearBridgeStatusHeartbeat();
   }));
-  process.on("SIGTERM", () => shutdown(codex, () => socket, () => {
+  process.on("SIGTERM", () => shutdownAllRuntimes(() => {
     isShuttingDown = true;
     clearReconnectTimer();
     clearRelayWatchdog();
     clearBridgeStatusHeartbeat();
   }));
+
+  function shutdownAllRuntimes(beforeExit = () => {}) {
+    shutdown(codex, () => socket, beforeExit);
+    for (const { runtime, transport } of runtimeTransports.values()) {
+      if (runtime.id !== primaryRuntime.id) {
+        transport.shutdown();
+      }
+    }
+  }
 
   // Routes decrypted app payloads through the same bridge handlers as before.
   function handleApplicationMessage(rawMessage) {
@@ -560,15 +622,19 @@ function startBridge({
     if (handleBridgeManagedThreadTurnsListRequest(rawMessage)) {
       return;
     }
+    if (handleBridgeManagedThreadListRequest(rawMessage, sendApplicationResponse)) {
+      return;
+    }
     const codexRequest = applyModelAliasesToCodexRequest(rawMessage, config.modelAliases);
     rememberForwardedRequestMethod(rawMessage);
     rememberThreadFromMessage("phone", codexRequest);
+    const routedRequest = routeRuntimeRequest(codexRequest);
     bridgeTrafficStats.record("codexOutbound", codexRequest, {
       label: classifyBridgeTrafficMessageLabel(rawMessage, {
         applicationRequestMethodsById: applicationTrafficRequestMethodsById,
       }),
     });
-    codex.send(codexRequest);
+    routedRequest.runtimeEntry.transport.send(routedRequest.message);
   }
 
   // Encrypts bridge-generated responses instead of letting the relay see plaintext.
@@ -665,6 +731,30 @@ function startBridge({
     });
   }
 
+  function handleBridgeManagedThreadListRequest(rawMessage, sendResponse) {
+    const parsed = safeParseJSON(rawMessage);
+    if (!parsed || parsed.method !== "thread/list" || parsed.id == null) {
+      return false;
+    }
+
+    rememberThreadFromMessage("phone", rawMessage);
+    (async () => {
+      const availableRuntimes = runtimeDescriptors.filter((runtime) => !unavailableRuntimeIds.has(runtime.id));
+      const results = await Promise.allSettled(availableRuntimes.map(async (runtime) => {
+        const result = await sendCodexRequestToRuntime(runtime.id, "thread/list", parsed.params || {});
+        return { runtime, result };
+      }));
+      sendResponse(JSON.stringify({
+        id: parsed.id,
+        result: mergeThreadListRuntimeResults(results),
+      }));
+    })().catch((error) => {
+      sendResponse(createJsonRpcErrorResponse(parsed.id, error, "thread_list_failed"));
+    });
+
+    return true;
+  }
+
   // Opens the ChatGPT sign-in URL in the default browser on the bridge Mac.
   async function openPendingAuthLoginOnMac(params) {
     if (process.platform !== "darwin") {
@@ -710,15 +800,23 @@ function startBridge({
     rememberThreadFromMessage("phone", rawMessage);
     (async () => {
       try {
+        const runtimeThread = findRuntimeThreadIdInValue(request.params);
+        const runtimeId = runtimeThread?.runtimeId || primaryRuntime.id;
         const response = await fetchAdaptiveThreadTurnsListForRelay(request, {
-          fetchPage: (params) => sendCodexRequest("thread/turns/list", params),
+          fetchPage: (params) => sendCodexRequestToRuntime(
+            runtimeId,
+            "thread/turns/list",
+            stripRuntimeThreadIdsFromValue(params)
+          ),
         });
+        const runtime = runtimeTransports.get(runtimeId)?.runtime || primaryRuntime;
+        const runtimeResponse = namespaceRuntimeThreadIdsInValue(response, runtime);
         relaySanitizedResponseMethodsById.set(String(request.id), {
           method: "thread/turns/list",
           createdAt: Date.now(),
         });
         sendApplicationResponse(sanitizeThreadHistoryImagesForRelay(
-          JSON.stringify(response),
+          JSON.stringify(runtimeResponse),
           "thread/turns/list"
         ));
       } catch (error) {
@@ -933,6 +1031,30 @@ function startBridge({
     }));
   }
 
+  function routeRuntimeRequest(rawMessage) {
+    const parsed = safeParseJSON(rawMessage);
+    const runtimeThread = findRuntimeThreadIdInValue(parsed?.params);
+    if (!runtimeThread) {
+      return {
+        runtimeEntry: runtimeTransports.get(primaryRuntime.id),
+        message: rawMessage,
+      };
+    }
+
+    const runtimeEntry = runtimeTransports.get(runtimeThread.runtimeId) || runtimeTransports.get(primaryRuntime.id);
+    if (!runtimeEntry || unavailableRuntimeIds.has(runtimeEntry.runtime.id)) {
+      return {
+        runtimeEntry: runtimeTransports.get(primaryRuntime.id),
+        message: rawMessage,
+      };
+    }
+
+    return {
+      runtimeEntry,
+      message: JSON.stringify(stripRuntimeThreadIdsFromValue(parsed)),
+    };
+  }
+
   // The spawned/shared Codex app-server stays warm across phone reconnects.
   // When iPhone reconnects it sends initialize again, but forwarding that to the
   // already-initialized Codex transport only produces "Already initialized".
@@ -950,6 +1072,7 @@ function startBridge({
     }
 
     if (method === "initialize" && parsed.id != null) {
+      lastInitializeParams = normalizeInitializeParamsForRuntime(parsed.params);
       const compatibilityError = bridgeManagedInitializeCompatibilityError(parsed.params || {});
       if (compatibilityError) {
         sendApplicationResponse(JSON.stringify({
@@ -961,9 +1084,12 @@ function startBridge({
 
       if (codexHandshakeState !== "warm") {
         forwardedInitializeRequestIds.add(String(parsed.id));
+        initializeSecondaryRuntimes(lastInitializeParams);
         return false;
       }
 
+      initializedRuntimeIds.add(primaryRuntime.id);
+      initializeSecondaryRuntimes(lastInitializeParams);
       sendApplicationResponse(JSON.stringify({
         id: parsed.id,
         result: {
@@ -1053,6 +1179,7 @@ function startBridge({
 
     if (parsed?.result != null) {
       codexHandshakeState = "warm";
+      initializedRuntimeIds.add(primaryRuntime.id);
       return;
     }
 
@@ -1061,12 +1188,75 @@ function startBridge({
       : "";
     if (errorMessage.includes("already initialized")) {
       codexHandshakeState = "warm";
+      initializedRuntimeIds.add(primaryRuntime.id);
     }
   }
 
   // Runs bridge-private JSON-RPC calls against the local app-server so token-bearing responses
   // can power bridge features like transcription without ever reaching the phone.
   function sendCodexRequest(method, params) {
+    return sendCodexRequestToRuntime(primaryRuntime.id, method, params);
+  }
+
+  async function sendCodexRequestToRuntime(runtimeId, method, params) {
+    const runtimeEntry = runtimeTransports.get(runtimeId) || runtimeTransports.get(primaryRuntime.id);
+    if (!runtimeEntry || unavailableRuntimeIds.has(runtimeEntry.runtime.id)) {
+      throw new Error(`Codex runtime is unavailable: ${runtimeId || primaryRuntime.id}`);
+    }
+    if (method !== "initialize") {
+      await ensureRuntimeInitialized(runtimeEntry);
+    }
+    return sendCodexRequestToInitializedRuntime(runtimeEntry, method, params);
+  }
+
+  function initializeSecondaryRuntimes(params = {}) {
+    for (const runtimeEntry of runtimeTransports.values()) {
+      if (runtimeEntry.runtime.id === primaryRuntime.id) {
+        continue;
+      }
+      ensureRuntimeInitialized(runtimeEntry, params).catch((error) => {
+        unavailableRuntimeIds.add(runtimeEntry.runtime.id);
+        console.warn(`[remodex] Failed to initialize Codex runtime ${runtimeEntry.runtime.displayName}: ${error.message}`);
+      });
+    }
+  }
+
+  function ensureRuntimeInitialized(runtimeEntry, params = lastInitializeParams || {}) {
+    if (!runtimeEntry || initializedRuntimeIds.has(runtimeEntry.runtime.id)) {
+      return Promise.resolve();
+    }
+    if (runtimeEntry.runtime.id === primaryRuntime.id && codexHandshakeState === "warm") {
+      initializedRuntimeIds.add(runtimeEntry.runtime.id);
+      return Promise.resolve();
+    }
+    const existingPromise = runtimeInitializePromises.get(runtimeEntry.runtime.id);
+    if (existingPromise) {
+      return existingPromise;
+    }
+    const initializePromise = sendCodexRequestToInitializedRuntime(
+      runtimeEntry,
+      "initialize",
+      normalizeInitializeParamsForRuntime(params)
+    )
+      .then(() => {
+        initializedRuntimeIds.add(runtimeEntry.runtime.id);
+      })
+      .catch((error) => {
+        const message = String(error?.message || "").toLowerCase();
+        if (message.includes("already initialized")) {
+          initializedRuntimeIds.add(runtimeEntry.runtime.id);
+          return;
+        }
+        throw error;
+      })
+      .finally(() => {
+        runtimeInitializePromises.delete(runtimeEntry.runtime.id);
+      });
+    runtimeInitializePromises.set(runtimeEntry.runtime.id, initializePromise);
+    return initializePromise;
+  }
+
+  function sendCodexRequestToInitializedRuntime(runtimeEntry, method, params) {
     const requestId = `bridge-managed-${randomBytes(12).toString("hex")}`;
     const payload = JSON.stringify({
       id: requestId,
@@ -1082,6 +1272,7 @@ function startBridge({
 
       bridgeManagedCodexRequestWaiters.set(requestId, {
         method,
+        runtimeId: runtimeEntry.runtime.id,
         resolve,
         reject,
         timeout,
@@ -1091,7 +1282,7 @@ function startBridge({
         bridgeTrafficStats.record("codexOutbound", payload, {
           label: classifyBridgeTrafficMessageLabel(payload),
         });
-        codex.send(payload);
+        runtimeEntry.transport.send(payload);
       } catch (error) {
         clearTimeout(timeout);
         bridgeManagedCodexRequestWaiters.delete(requestId);
@@ -1144,7 +1335,9 @@ function startBridge({
   }
 
   function publishBridgeStatus(status) {
-    lastPublishedBridgeStatus = buildPublishedBridgeStatus(status, bridgeTrafficStats.snapshot());
+    lastPublishedBridgeStatus = buildPublishedBridgeStatus(status, bridgeTrafficStats.snapshot(), {
+      runtimeConnection,
+    });
     onBridgeStatus?.(lastPublishedBridgeStatus);
   }
 
@@ -2583,6 +2776,7 @@ function buildPublishedBridgeStatus(
   {
     lastActivityAt = null,
     heartbeatOptions = {},
+    runtimeConnection = null,
   } = {}
 ) {
   const baseStatus = lastActivityAt == null
@@ -2594,8 +2788,252 @@ function buildPublishedBridgeStatus(
 
   return {
     ...baseStatus,
+    ...(runtimeConnection ? { runtimeConnection } : {}),
     traffic: trafficSnapshot,
   };
+}
+
+function buildRuntimeDescriptors(config = {}) {
+  const remoteHosts = Array.isArray(config.codexRemoteHosts)
+    ? config.codexRemoteHosts
+    : [];
+  const normalizedRemoteHosts = remoteHosts
+    .map((host) => normalizeNonEmptyString(host))
+    .filter(Boolean)
+    .filter((host, index, list) => list.indexOf(host) === index);
+  return [
+    {
+      id: LOCAL_RUNTIME_ID,
+      transport: "local",
+      endpoint: config.codexEndpoint || "",
+      remoteHost: "",
+      displayName: "Local Mac",
+    },
+    ...normalizedRemoteHosts.map((host) => ({
+      id: `remote:${host}`,
+      transport: "remote",
+      endpoint: "",
+      remoteHost: host,
+      displayName: host,
+    })),
+  ];
+}
+
+function buildRuntimeConnectionStatus(runtimeDescriptors = []) {
+  if (!Array.isArray(runtimeDescriptors) || runtimeDescriptors.length <= 1) {
+    return {
+      transport: "local",
+      displayName: "Local Mac",
+    };
+  }
+  return {
+    transport: "multi",
+    displayName: "Local Mac + remotes",
+    runtimes: runtimeDescriptors.map(runtimeDescriptorToConnectionStatus),
+  };
+}
+
+function runtimeDescriptorToConnectionStatus(runtime) {
+  return {
+    id: runtime.id,
+    transport: runtime.transport,
+    remoteHost: runtime.remoteHost || undefined,
+    displayName: runtime.displayName,
+    isRemote: runtime.transport === "remote",
+  };
+}
+
+function normalizeInitializeParamsForRuntime(params = {}) {
+  const normalizedParams = params && typeof params === "object" && !Array.isArray(params)
+    ? { ...params }
+    : {};
+  const clientInfo = normalizedParams.clientInfo && typeof normalizedParams.clientInfo === "object" && !Array.isArray(normalizedParams.clientInfo)
+    ? normalizedParams.clientInfo
+    : null;
+  if (!clientInfo) {
+    normalizedParams.clientInfo = {
+      name: "remodex_bridge",
+      title: "Remodex Bridge",
+      version: bridgePackageVersion || "0.0.0",
+    };
+  }
+  return normalizedParams;
+}
+
+function mergeThreadListRuntimeResults(settledResults) {
+  const fulfilled = settledResults
+    .filter((result) => result.status === "fulfilled")
+    .map((result) => result.value);
+  const firstResult = fulfilled[0]?.result && typeof fulfilled[0].result === "object"
+    ? fulfilled[0].result
+    : {};
+  const merged = { ...firstResult };
+  for (const key of ["data", "items", "threads"]) {
+    delete merged[key];
+  }
+  const preferredKey = ["data", "items", "threads"].find((key) => Array.isArray(firstResult[key])) || "data";
+  merged[preferredKey] = fulfilled.flatMap(({ runtime, result }) => {
+    const threads = ["data", "items", "threads"]
+      .map((key) => Array.isArray(result?.[key]) ? result[key] : null)
+      .find(Boolean) || [];
+    return threads.map((thread) => namespaceRuntimeThreadObject(thread, runtime));
+  });
+  merged.remodexRuntimes = fulfilled.map(({ runtime }) => runtimeDescriptorToConnectionStatus(runtime));
+  return merged;
+}
+
+function namespaceRuntimeMessageForRelay(rawMessage, runtime) {
+  const parsed = safeParseJsonForRuntime(rawMessage);
+  if (!parsed) {
+    return rawMessage;
+  }
+  const next = { ...parsed };
+  if (next.params != null) {
+    next.params = namespaceRuntimeThreadIdsInValue(next.params, runtime);
+  }
+  if (next.result != null) {
+    next.result = looksLikeThreadObject(next.result)
+      ? namespaceRuntimeThreadObject(next.result, runtime)
+      : namespaceRuntimeThreadIdsInValue(next.result, runtime);
+  }
+  return JSON.stringify(next);
+}
+
+function namespaceRuntimeThreadObject(thread, runtime) {
+  if (!thread || typeof thread !== "object" || Array.isArray(thread)) {
+    return thread;
+  }
+  const next = namespaceRuntimeThreadIdsInValue(thread, runtime);
+  if (typeof thread.id === "string") {
+    next.id = namespaceRuntimeThreadId(thread.id, runtime);
+  }
+  next.remodexRuntime = runtimeDescriptorToConnectionStatus(runtime);
+  next.runtimeConnection = runtimeDescriptorToConnectionStatus(runtime);
+  return next;
+}
+
+function namespaceRuntimeThreadIdsInValue(value, runtime) {
+  if (Array.isArray(value)) {
+    return value.map((item) => namespaceRuntimeThreadIdsInValue(item, runtime));
+  }
+  if (!value || typeof value !== "object") {
+    return value;
+  }
+  const next = {};
+  for (const [key, itemValue] of Object.entries(value)) {
+    if (isThreadIdFieldName(key) && typeof itemValue === "string") {
+      next[key] = namespaceRuntimeThreadId(itemValue, runtime);
+    } else if (key === "thread" && itemValue && typeof itemValue === "object" && !Array.isArray(itemValue)) {
+      next[key] = namespaceRuntimeThreadObject(itemValue, runtime);
+    } else {
+      next[key] = namespaceRuntimeThreadIdsInValue(itemValue, runtime);
+    }
+  }
+  return next;
+}
+
+function namespaceRuntimeThreadId(threadId, runtime) {
+  if (runtime?.id === LOCAL_RUNTIME_ID) {
+    return threadId;
+  }
+  if (parseRuntimeThreadId(threadId)) {
+    return threadId;
+  }
+  return `${RUNTIME_THREAD_ID_PREFIX}${encodeURIComponent(runtime.id)}:${threadId}`;
+}
+
+function stripRuntimeThreadIdsFromValue(value) {
+  if (Array.isArray(value)) {
+    return value.map(stripRuntimeThreadIdsFromValue);
+  }
+  if (!value || typeof value !== "object") {
+    return value;
+  }
+  const next = {};
+  for (const [key, itemValue] of Object.entries(value)) {
+    if (isThreadIdFieldName(key) && typeof itemValue === "string") {
+      next[key] = parseRuntimeThreadId(itemValue)?.threadId || itemValue;
+    } else {
+      next[key] = stripRuntimeThreadIdsFromValue(itemValue);
+    }
+  }
+  return next;
+}
+
+function findRuntimeThreadIdInValue(value) {
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = findRuntimeThreadIdInValue(item);
+      if (found) {
+        return found;
+      }
+    }
+    return null;
+  }
+  if (!value || typeof value !== "object") {
+    return null;
+  }
+  for (const [key, itemValue] of Object.entries(value)) {
+    if (isThreadIdFieldName(key) && typeof itemValue === "string") {
+      const parsed = parseRuntimeThreadId(itemValue);
+      if (parsed) {
+        return parsed;
+      }
+    }
+    const found = findRuntimeThreadIdInValue(itemValue);
+    if (found) {
+      return found;
+    }
+  }
+  return null;
+}
+
+function parseRuntimeThreadId(value) {
+  if (typeof value !== "string" || !value.startsWith(RUNTIME_THREAD_ID_PREFIX)) {
+    return null;
+  }
+  const rest = value.slice(RUNTIME_THREAD_ID_PREFIX.length);
+  const separatorIndex = rest.indexOf(":");
+  if (separatorIndex < 0) {
+    return null;
+  }
+  const runtimeId = decodeURIComponent(rest.slice(0, separatorIndex));
+  const threadId = rest.slice(separatorIndex + 1);
+  if (!runtimeId || !threadId) {
+    return null;
+  }
+  return { runtimeId, threadId };
+}
+
+function isThreadIdFieldName(key) {
+  return key === "threadId" ||
+    key === "thread_id" ||
+    key === "parentThreadId" ||
+    key === "parent_thread_id";
+}
+
+function looksLikeThreadObject(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value) || typeof value.id !== "string") {
+    return false;
+  }
+  return typeof value.cwd === "string" ||
+    typeof value.current_working_directory === "string" ||
+    typeof value.working_directory === "string" ||
+    typeof value.title === "string" ||
+    typeof value.preview === "string" ||
+    value.createdAt != null ||
+    value.created_at != null ||
+    value.updatedAt != null ||
+    value.updated_at != null ||
+    Array.isArray(value.turns);
+}
+
+function safeParseJsonForRuntime(rawMessage) {
+  try {
+    return JSON.parse(rawMessage);
+  } catch {
+    return null;
+  }
 }
 
 function createBridgeTrafficStats({
